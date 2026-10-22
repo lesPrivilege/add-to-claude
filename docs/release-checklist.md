@@ -21,10 +21,10 @@ A release goes out only when each line is checked or carries an explicit owner d
 Use throwaway conversations. Mark each line PASS, FAIL, BLOCKED or NOT RUN. Items with no owner result for 0.6.0 are marked ◦.
 
 - Start: launch from the new location; still signed in; Accessibility still allowed; open at login off and on ◦.
-- Keys: global shortcut, click-away, pin, Esc, ⌘W, ⌘R, ⌘, ◦.
+- Keys: global shortcut, click-away, pin, Esc, ⌘W, ⌘R, ⌘, ◦; a file dragged from Finder into ChatGPT's composer keeps the panel and attaches, one dropped elsewhere hides it.
 - Reading: several old conversations in turn; a long paged one; a branched turn ◦; one with cards, entities or citations ◦; a reply in progress keeps Add off.
 - Writing: an empty Claude draft; a non-empty draft with the caret in the middle ◦; a second app such as TextEdit ◦; the same scope twice ◦; Choose turns… with a gap ◦; New after replying in ChatGPT; a switch between Claude conversations in one window ◦.
-- Files: an uploaded PDF or text file, an image, and two same-name generated files; each saved once, with its own path and SHA-256.
+- Files: an uploaded PDF or text file, an image, and two same-name generated files; each saved once, with its own path and SHA-256; a saved file dragged from the files list into Claude for Mac's message box attaches.
 - Terminals, in Terminal and one other terminal app: Add copies the line and brings the window forward; ⌘V into a tab running Claude Code and one running Codex (nothing runs; the agent reads the file on send); ⌘V at a shell prompt (an unexecuted line); Copy Again copies the line and keeps the question open; a minimized terminal window comes back; one conversation added to two terminal windows gets two files; drag across turns in Choose turns…, also sideways out of the popover; Clear History removes the hand-off files.
 - Failure: Accessibility revoked mid-session (E09) ◦; network lost during a download (E10) ◦; the target window closed before Add (E16).
 - Appearance: dark appearance and VoiceOver over the bar, Files popover, turn picker and Settings ◦.

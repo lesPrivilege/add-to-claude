@@ -149,6 +149,47 @@ final class ClosureButton: NSButton {
     }
 }
 
+/// A saved file's mark in the files list: its icon and "Saved", dragged out as the file itself. A chat app's
+/// message box cannot read a path in the text, so the user drags the file in, as from Finder.
+final class FileDrag: NSStackView, NSDraggingSource {
+    private let url: URL
+    init(_ url: URL) {
+        self.url = url
+        super.init(frame: .zero)
+        let icon = NSImageView(image: NSWorkspace.shared.icon(forFile: url.path))
+        icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        setViews([icon, label("Saved", size: 11, color: .secondaryLabelColor)], in: .leading)
+        spacing = 4
+        toolTip = "Drag into a message box · \(url.path)"
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityLabel("Saved: \(url.lastPathComponent)")
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// The whole mark takes the press, not its icon or text, and the first one counts: the panel's app is
+    /// rarely active.
+    override func hitTest(_ point: NSPoint) -> NSView? { frame.contains(point) ? self : nil }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {
+        // A copy deleted since it was saved has nothing to drag.
+        guard FileDrag.dragging == nil, FileManager.default.fileExists(atPath: url.path) else { return }
+        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+        item.setDraggingFrame(bounds, contents: NSWorkspace.shared.icon(forFile: url.path))
+        FileDrag.dragging = self // The popover may close mid-drag; the source lives until the drop.
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+    private static var dragging: FileDrag?
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
+    }
+    func draggingSession(_ session: NSDraggingSession, endedAt point: NSPoint, operation: NSDragOperation) {
+        FileDrag.dragging = nil
+    }
+}
+
 /// What the panel's header shows about an update.
 enum UpdateOffer: Equatable {
     case none

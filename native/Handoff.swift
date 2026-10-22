@@ -733,8 +733,7 @@ final class HandoffBar: NSViewController {
             box.isEnabled = row.saved == nil
             box.state = box.isEnabled ? .on : .off
             box.lineBreakMode = .byTruncatingMiddle
-            let state = label(row.saved != nil ? "Saved" : "Not downloaded", size: 11, color: .secondaryLabelColor)
-            state.toolTip = row.saved?.path
+            let state: NSView = row.saved.map(FileDrag.init) ?? label("Not downloaded", size: 11, color: .secondaryLabelColor)
             let line = NSStackView(views: [box, NSView(), state])
             line.widthAnchor.constraint(equalToConstant: 380).isActive = true
             list.addArrangedSubview(line)
@@ -747,7 +746,10 @@ final class HandoffBar: NSViewController {
         list.translatesAutoresizingMaskIntoConstraints = false
         scroll.heightAnchor.constraint(equalToConstant: CGFloat(min(rows.count, 10)) * 26).isActive = true
         scroll.widthAnchor.constraint(equalToConstant: 388).isActive = true
-        let note = label("Saved to \(FilesFolder.root.path)", size: 11, color: .secondaryLabelColor)
+        let note = NSTextField(wrappingLabelWithString: "Saved to \(FilesFolder.root.path). Drag a saved file into a chat app's message box.")
+        note.font = .systemFont(ofSize: 11)
+        note.textColor = .secondaryLabelColor
+        note.preferredMaxLayoutWidth = 388
         let downloadButton = ClosureButton(title: "Download Selected", glyph: "download") { [weak self] in
             let ids = boxes.filter { $0.0.state == .on }.map(\.1)
             guard !ids.isEmpty else { return }

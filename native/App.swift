@@ -179,17 +179,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     /// A popover's dismissal: a click in another app, or another app coming forward, hides the panel unless it
     /// is pinned. A nonactivating panel may never make this app active, so resign notifications alone miss it.
+    /// A left click decides when it is released, not pressed: a file dragged from Finder onto the chat is
+    /// released over the panel and keeps it, where hiding on the press took the drop target away.
     private func watchForElsewhere() {
         let elsewhere = { [weak self] in
-            guard let self, self.panel.isVisible, !self.staysOpen else { return }
+            guard let self, self.panel.isVisible, !self.staysOpen,
+                  !self.panel.frame.contains(NSEvent.mouseLocation) else { return }
             self.panel.orderOut(nil)
             self.item.button?.highlight(false)
         }
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { _ in elsewhere() }
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .rightMouseDown]) { _ in elsewhere() }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
-                                                          object: nil, queue: .main) { note in
+                                                          object: nil, queue: .main) { [weak self] note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            if app?.processIdentifier != ProcessInfo.processInfo.processIdentifier { elsewhere() }
+            guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            self?.afterRelease(elsewhere)
         }
+    }
+
+    /// An app that comes forward under a pressed button (Finder, as a drag starts) waits for the release. A
+    /// drag session may keep the release from the global monitor, so the button is watched instead.
+    private func afterRelease(_ run: @escaping () -> Void) {
+        guard NSEvent.pressedMouseButtons & 1 != 0 else { return run() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.afterRelease(run) }
     }
 }

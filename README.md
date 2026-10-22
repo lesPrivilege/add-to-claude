@@ -25,11 +25,12 @@ Today the source is ChatGPT. The destination can be any app with a text box, or 
 
 ### Features
 
-- **The panel.** Click the menu-bar icon and ChatGPT opens under it, with its own login that survives restarts. Hiding the panel keeps the page, so a reply keeps streaming. Unless you pin it, the panel hides when you click into another app.
+- **The panel.** Click the menu-bar icon and ChatGPT opens under it, with its own login that survives restarts. Hiding the panel keeps the page, so a reply keeps streaming. Unless you pin it, the panel hides when you click into another app; a file dragged from Finder onto the chat keeps it open.
 - **The bar.** Under the chat, a thin bar shows the open conversation (turns, files, Verified or Partial), Preview, Copy and Save, the files list, a picker of open windows, and **Add to {app}**.
 - **Add.**
   - Files first: the conversation's files are downloaded into a folder for that conversation.
   - Then the text: every turn, with its role, original Markdown, references and each file's local path and SHA-256, goes into the end of the chosen message box.
+  - A chat app's message box cannot open those paths. Drag a saved file from the files list into it, as from Finder; Add never attaches files itself.
   - The target app is not brought forward, and nothing is sent. An app that ignores Accessibility writes (Claude for Mac, for one) gets a paste: ⌘V sent to that app alone, and the clipboard is restored once the paste reaches the draft. Terminals work differently; see [Terminals](#terminals).
 - **Turn scope.** A small menu left of Add shows what Add will put in: "All · 42", "New · 6" or "3 selected". It picks by itself (Auto), and you can override it for one Add.
 - **Settings** (⌘,) opens in the panel's place; closing it brings the panel back. It includes open at login, show at launch, keep the panel open, a shortcut to show the panel, start with the last window, download files on Add, the files folder, the apps Add pastes into, what Add remembers and for how long, reloading ChatGPT, clearing the web cache (the sign-in is kept), a diagnostics export without message text, Accessibility status, the version and signature, and sign out.
@@ -149,11 +150,12 @@ Add to Claude 把这个按钮找了回来，并让它能去更多地方。聊天
 
 ### 功能
 
-- **面板。** 点击菜单栏图标，ChatGPT 在图标下方展开；登录状态独立于浏览器，重启后仍在。收起面板不会丢掉页面，正在生成的回复会继续。除非固定，点进其他应用时面板会自动收起。
+- **面板。** 点击菜单栏图标，ChatGPT 在图标下方展开；登录状态独立于浏览器，重启后仍在。收起面板不会丢掉页面，正在生成的回复会继续。除非固定，点进其他应用时面板会自动收起；从访达把文件拖到聊天里时面板保持打开。
 - **底栏。** 聊天下方的细栏显示当前对话（轮数、文件、Verified 或 Partial），提供 Preview、Copy、Save、文件列表、已打开窗口的选择器，以及 **Add to {应用}**。
 - **Add。**
   - 先处理文件：对话中的文件下载到这段对话专属的文件夹。
   - 再写入文字：每一轮连同角色、原始 Markdown、引用，以及每个文件的本地路径和 SHA-256，追加到所选输入框的末尾。
+  - 聊天应用的输入框读不了这些路径。可从文件列表把已保存的文件拖进去，就像从访达拖一样；Add 本身从不附加文件。
   - 目标应用不会被切到前台，也不会发送任何内容。不接受辅助功能写入的应用（例如 Claude for Mac）改用粘贴：只向该应用发送 ⌘V，粘贴进入草稿后恢复剪贴板。终端的做法不同，见[终端](#终端)。
 - **轮次范围。** Add 左边的小菜单显示这次会放进去什么：「All · 42」「New · 6」或「3 selected」。它会自动选择（Auto），你也可以只为这一次 Add 改选。
 - **设置**（⌘,）在面板的位置打开，关闭后回到面板。其中有：登录时打开、启动时显示面板、保持面板常开、显示面板的快捷键、默认使用上次的窗口、Add 时下载文件、文件夹位置、Add 改用粘贴的应用、记住添加过什么以及保留多久、重新载入 ChatGPT、清除网页缓存（保留登录）、导出不含消息正文的诊断信息、辅助功能权限状态、版本与签名，以及退出登录。
