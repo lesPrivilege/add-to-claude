@@ -24,6 +24,15 @@ At approximately 100 ms sampling intervals, the app peaked at 49.6 MiB and its W
 
 The owner accepted the visual result for the prerelease and ended the run. Separate live checks for manual Stop, reload, reopening, full content comparison and Space download remain open.
 
+### 0.8.1 prerelease
+
+| Area                        | Evidence                                                                                                                                                                                                                                                                          |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Final build 17              | Clean `npm ci`, 148 unit checks, 22 headless Chromium checks, 128 delivery checks, 56 WKWebView checks, 77 bar checks and 65 Accessibility checks on synthetic windows. Prettier passed.                                                                                          |
+| Diagnostics                 | Independent review reproduced and rechecked redaction of arbitrary keys and values. GET and streamed POST both produce allowlisted structure and unknown-field counts.                                                                                                            |
+| Installation and signing    | Replaced and launched `/Applications/Add to Claude.app` with 0.8.1 build 17. Strict code signature verification passed using `add-to-claude Local`, CDHash `97a08dfbf3c4af7d1ce55d522447596979e415c6`. Gatekeeper rejected the local certificate as expected for this prerelease. |
+| Real update and interaction | The owner accepted the visual preview run above and chose manual replacement. An installed-client Sparkle update through **Check for Updates…** and the remaining live scenarios were not run for 0.8.1.                                                                          |
+
 ## ChatGPT capture preview (2026-11-27)
 
 This working-tree preview was built and signature-checked on the local Mac. Its automated fixtures contain synthetic conversation content.
