@@ -54,6 +54,7 @@ test('layout tags unwrap to their content, dedented and separated by block', () 
   ]);
   // The image is content left out; icons and dividers are decoration.
   assert.equal(result.omitted, 1);
+  assert.deepEqual(result.images, ['turn1image0']);
 });
 
 test("a writing block keeps its Markdown; a scripted widget's template lines go", () => {
@@ -147,6 +148,7 @@ test('private-use markers become display text, drop citations and leave out imag
     { marker: 'citeturn0search1', refs: ['turn0search1'] },
   ]);
   assert.equal(result.omitted, 1);
+  assert.deepEqual(result.images, []);
 });
 
 test('text without markup is returned exactly, trailing spaces and blank lines included', () => {
@@ -154,6 +156,7 @@ test('text without markup is returned exactly, trailing spaces and blank lines i
     assert.deepEqual(readableMarkdown(text), {
       markdown: text,
       cites: [],
+      images: [],
       omitted: 0,
       unreadable: 0,
     });

@@ -226,6 +226,20 @@ export function validateConversation(data) {
     }
     if (turn.sourceMessageId !== undefined)
       output.sourceMessageId = id(turn.sourceMessageId, 'Rendered source message ID');
+    if (turn.sourceMessageIds !== undefined)
+      output.sourceMessageIds = array(turn.sourceMessageIds, 'Source message IDs', 1000).map(
+        (value) => id(value, 'Source message ID'),
+      );
+    if (turn.renderedMarkdown !== undefined) {
+      output.renderedMarkdown = count(
+        string(turn.renderedMarkdown, 'Rendered turn Markdown', LIMITS.maxTextBytes),
+      );
+      output.contentFidelity = 'partial';
+    }
+    if (turn.uiSource?.length)
+      output.uiSource = array(turn.uiSource, 'ChatGPT UI sources', 1000).map((value) =>
+        count(string(value, 'ChatGPT UI source', LIMITS.maxTextBytes)),
+      );
     // The source's raw text parts, as stored. `markdown` is their readable form: the same text
     // with ChatGPT's rendering markup (citation markers, layout tags) resolved.
     if (turn.originalParts !== undefined)

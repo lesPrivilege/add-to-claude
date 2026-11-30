@@ -64,6 +64,11 @@ export function citationSources(metadata, base) {
   return { linkedText, sourceById };
 }
 
+/** Whether the metadata describes an image group, which the text may show with no mark of its own. */
+export const hasImageGroup = (metadata) =>
+  Array.isArray(metadata.content_references) &&
+  metadata.content_references.some((reference) => reference?.type === 'image_group');
+
 /**
  * Marks for one message's text. Each inline citation leaves a mark in place, numbered once its
  * turn's source list is final (a turn may span several messages): the links it resolves to, or
@@ -123,9 +128,17 @@ const citationDetails = [
 
 /**
  * A message's source list: every link in its citation metadata, then the sources its inline
- * citations name. Unfamiliar structures and unresolved citations are reported through `issue`.
+ * citations name, then those of the images it left out. Unfamiliar structures and unresolved
+ * citations are reported through `issue`; a left-out image is already reported as omitted.
  */
-export function messageCitations(metadata, base, cites, { linkedText, sourceById }, issue) {
+export function messageCitations(
+  metadata,
+  base,
+  cites,
+  { linkedText, sourceById },
+  issue,
+  images = [],
+) {
   const citations = [];
   const seen = new Set();
   const add = (url, title, sourceLocator) => {
@@ -213,7 +226,7 @@ export function messageCitations(metadata, base, cites, { linkedText, sourceById
     }
     for (const key of containers) collect(value[key], `${path}.${key}`, depth + 1);
   };
-  for (const key of ['citations', 'content_references'])
+  for (const key of ['citations', 'content_references', 'sources'])
     if (metadata[key] !== undefined && metadata[key] !== null)
       collect(metadata[key], `${base}.message.metadata.${key}`);
   let unresolved = false;
@@ -229,6 +242,15 @@ export function messageCitations(metadata, base, cites, { linkedText, sourceById
       'Some inline citations could not be matched to a source link; each is marked [?] in the text. Review the original turn to verify them.',
       `${base}.message.content`,
     );
+  for (const source of images.map((ref) => sourceById.get(ref)))
+    if (source) add(source.url, source.title, source.sourceLocator);
+  if (Array.isArray(metadata.search_result_groups))
+    for (const [groupIndex, group] of metadata.search_result_groups.slice(0, 1000).entries())
+      if (Array.isArray(group?.entries))
+        collect(
+          group.entries,
+          `${base}.message.metadata.search_result_groups[${groupIndex}].entries`,
+        );
   return citations;
 }
 

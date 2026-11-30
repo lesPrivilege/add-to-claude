@@ -51,6 +51,7 @@ export function mergeConversationStream(base, request, reply) {
   if (!['observed-response', 'new-conversation', 'partial-history'].includes(coverage))
     throw new Error('The saved source has no coverage evidence.');
   const mapping = Object.assign(Object.create(null), conversation.mapping);
+  let nodeCount = Object.keys(mapping).length;
   if (!own(mapping, request.parent_message_id))
     throw new Error(
       'The source is missing the exchange parent. Earlier messages cannot be verified.',
@@ -68,11 +69,11 @@ export function mergeConversationStream(base, request, reply) {
       throw new Error('The observed message is incomplete or has no stable identity.');
   };
   const add = (message, parentId) => {
-    if (Object.keys(mapping).length >= 20000)
-      throw new RangeError('The conversation exceeds the node limit.');
+    if (nodeCount >= 20000) throw new RangeError('The conversation exceeds the node limit.');
     if (!identity(parentId) || parentId === message.id || !own(mapping, parentId))
       throw new Error('The observed message has an unavailable parent.');
     mapping[message.id] = { id: message.id, parent: parentId, children: [], message };
+    nodeCount++;
     if (
       Array.isArray(mapping[parentId].children) &&
       !mapping[parentId].children.includes(message.id)

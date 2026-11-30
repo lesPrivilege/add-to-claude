@@ -1,6 +1,6 @@
 import { importBrowserResponse } from './chatgpt-response.js';
 import { validateConversation } from './model.js';
-import { describeTurns, labelText, projectMarkdown } from './projection.js';
+import { labelText, projectMarkdown } from './projection.js';
 import { sha256Hex } from './sha256.js';
 
 export const MAX_MARKDOWN = 16 * 1024 * 1024;
@@ -10,10 +10,13 @@ export const MAX_MARKDOWN = 16 * 1024 * 1024;
  * the app needs to point file lines at local copies. Line numbers are those of this text.
  */
 export function handoff(model, { turnIds = null, note = '' } = {}) {
+  return prepareHandoff(model, { turnIds, note });
+}
+
+function prepareHandoff(model, options) {
   const lines = {};
-  const markdown = projectMarkdown(model, lines, { turnIds, note });
+  const markdown = projectMarkdown(model, lines, options);
   const { selection } = lines;
-  const turnNumber = new Map(model.turns.map((turn, index) => [turn.id, index + 1]));
   if (new TextEncoder().encode(markdown).byteLength > MAX_MARKDOWN)
     throw new Error('This conversation exceeds the 16 MiB context limit.');
   const fileChecks = selection.verification.issues.filter((issue) =>
@@ -34,7 +37,7 @@ export function handoff(model, { turnIds = null, note = '' } = {}) {
         id: file.id.slice(file.id.indexOf(':') + 1),
         name: file.name,
         label: labelText(file.name),
-        turn: turnNumber.get(file.turnId) ?? 0,
+        turn: selection.positions.get(file.turnId) ?? 0,
         messageId: file.messageId ?? '',
         line: lines.files.get(file.id),
         check: check ? lines.checks.get(check.message) : -1,
@@ -65,6 +68,7 @@ export function handoff(model, { turnIds = null, note = '' } = {}) {
       (counts, { code }) => Object.assign(counts, { [code]: (counts[code] ?? 0) + 1 }),
       {},
     ),
+    ...(lines.turnList ? { turnList: lines.turnList } : {}),
   };
 }
 
@@ -77,5 +81,5 @@ export function compileModel(packet) {
 export function compile(packet, model = compileModel(packet)) {
   // Per turn, for choosing turns and for telling what was added before: id, role, position, preview,
   // file keys and the SHA-256 of the turn's projected body.
-  return { ...handoff(model), turnList: describeTurns(model, sha256Hex) };
+  return prepareHandoff(model, { hashTurn: sha256Hex });
 }

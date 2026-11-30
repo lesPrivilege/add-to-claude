@@ -91,6 +91,7 @@ final class Tag: NSView {
         super.init(frame: .zero)
         image.contentTintColor = .secondaryLabelColor
         text.setContentHuggingPriority(.required, for: .horizontal)
+        text.setContentCompressionResistancePriority(.required, for: .horizontal)
         let row = NSStackView(views: [image, text])
         row.spacing = 3
         row.edgeInsets = NSEdgeInsets(top: 1, left: 4, bottom: 1, right: 6)

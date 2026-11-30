@@ -207,7 +207,7 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
   const publish = (value) => {
     const selected = surface();
     if (!selected?.id || value.id !== selected.id) return false;
-    const bytes = encoder.encode(value.body).byteLength;
+    const bytes = value.bytes ?? encoder.encode(value.body).byteLength;
     if (bytes > maxBytes) throw new Error('size');
     snapshot = value;
     remember(value, bytes);
@@ -315,8 +315,35 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
       }),
     };
   };
-  const failSocket = (active) => {
+  const prepareStream = (active, reply) => {
+    if (!reply.conversationId || (active.boundId && active.boundId !== reply.conversationId))
+      throw new Error('changed source');
+    const next = mergeConversationStream(active.base, active.request, reply);
+    if (reply.socketTopic)
+      next.socket = {
+        origin: 'wss://ws.chatgpt.com',
+        topic: reply.socketTopic,
+        coverage: 'unverified-replay',
+        terminalObserved: reply.socketTerminalObserved,
+      };
+    const body = JSON.stringify(next);
+    const bytes = encoder.encode(body).byteLength;
+    if (bytes > maxBytes) throw new Error('size');
+    const ready = {
+      id: reply.conversationId,
+      body,
+      bytes,
+      method: 'POST',
+      responseUrl: active.responseURL,
+      capturedAt: new Date().toISOString(),
+    };
+    cached = next;
+    return ready;
+  };
+  const failSocket = (active, recover = false) => {
     if (job !== active || active.version !== generation) return;
+    const current = recover ? active.socketReader?.result() : null;
+    const prefix = current?.messages.length ? current : recover ? active.detachedReply : null;
     active.socketFailed = true;
     active.socketReader = null;
     if (active.socketTimer) clearTimeout(active.socketTimer);
@@ -329,8 +356,8 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
       if (active.boundId) recent.delete(active.boundId);
       unavailable(active.version);
     } else if (active.finished && active.ready) {
-      // The socket part never completed: what the POST stream gave is all there is, published as partial.
       try {
+        if (prefix?.messages.length) active.ready = prepareStream(active, prefix);
         if (publish(active.ready)) job = null;
       } catch {
         job = null;
@@ -342,7 +369,7 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
   // turn, or at the byte limit; never at a fixed time from the start.
   const armSocket = (active) => {
     if (active.socketTimer) clearTimeout(active.socketTimer);
-    active.socketTimer = setTimeout(() => failSocket(active), 120000);
+    active.socketTimer = setTimeout(() => failSocket(active, true), 120000);
   };
   const retireSocket = (active) => {
     active.socketRetired = true;
@@ -360,21 +387,7 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
       active.socketFailed
     )
       return;
-    const next = mergeConversationStream(active.base, active.request, active.socketReply);
-    next.socket = {
-      origin: 'wss://ws.chatgpt.com',
-      topic: active.handoff.topic,
-      coverage: 'unverified-replay',
-      terminalObserved: active.socketReply.socketTerminalObserved,
-    };
-    cached = next;
-    active.ready = {
-      id: active.replyId,
-      body: JSON.stringify(next),
-      method: 'POST',
-      responseUrl: active.responseURL,
-      capturedAt: new Date().toISOString(),
-    };
+    active.ready = prepareStream(active, active.socketReply);
     active.socketReady = true;
     const published = publish(active.ready);
     if (published && active.socketRetired) job = null;
@@ -401,6 +414,10 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
   // The page closed or left the reply's subscription before its answer ended. The inactivity timer
   // keeps running: a renewed subscription within it replays the turn, otherwise the reply is partial.
   const detachSocket = (active) => {
+    if (active.socketReader) {
+      const reply = active.socketReader.result();
+      if (reply.messages.length) active.detachedReply = reply;
+    }
     active.socket = null;
     active.socketReader = null;
   };
@@ -547,6 +564,22 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
     });
   }
   const captureStream = async (responsePromise, bodyPromise, selected, requested, active) => {
+    let stream,
+      malformed = false;
+    const recoverPrefix = () => {
+      if (
+        job !== active ||
+        !stream?.messageCount ||
+        !stream.conversationId ||
+        surface()?.id !== stream.conversationId
+      )
+        return false;
+      try {
+        return publish(prepareStream(active, { ...stream.result(), complete: false }));
+      } catch {
+        return false;
+      }
+    };
     try {
       const request = selectedRequest(await bodyPromise, selected);
       if (active.version !== generation) return;
@@ -561,12 +594,21 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
         !/^text\/event-stream(?:;|$)/iu.test(response.headers.get('content-type') ?? '')
       )
         throw new Error('not a stream');
-      const stream = createChatGPTStream({ expectedConversationId: request.conversation_id });
+      stream = createChatGPTStream({ expectedConversationId: request.conversation_id });
       const decoder = createEventStreamDecoder({
         onEvent: (event) => {
           stream.accept(event);
           active.replyId = stream.conversationId;
-          if (stream.handoff && !active.handoff && stream.result().messages.length === 0) {
+          if (
+            active.isNew &&
+            active.replyId &&
+            surface()?.id === active.replyId &&
+            !active.assigned
+          ) {
+            active.assigned = true;
+            window.dispatchEvent?.(new Event('add-to-claude:assigned-conversation'));
+          }
+          if (stream.handoff && !active.handoff && stream.messageCount === 0) {
             active.handoff = stream.handoff;
             // The page may never subscribe; the reply then fails as any silent socket does.
             armSocket(active);
@@ -576,24 +618,36 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
             throw new Error('changed source');
         },
       });
-      if (!(await read(response, active.version, (bytes) => decoder.push(bytes), true))) return;
-      decoder.finish();
+      if (
+        !(await read(
+          response,
+          active.version,
+          (bytes) => {
+            try {
+              decoder.push(bytes);
+            } catch (error) {
+              malformed = true;
+              throw error;
+            }
+          },
+          true,
+        ))
+      )
+        return;
+      try {
+        decoder.finish();
+      } catch (error) {
+        malformed = true;
+        throw error;
+      }
       const reply = stream.result();
       if (!reply.conversationId || (active.boundId && active.boundId !== reply.conversationId))
         throw new Error('changed source');
-      const next = mergeConversationStream(active.base, request, reply);
       if (active.version !== generation) return;
       const current = surface();
       if (current?.id && current.id !== reply.conversationId) return;
-      cached = next;
       active.finished = true;
-      active.ready = {
-        id: reply.conversationId,
-        body: JSON.stringify(next),
-        method: 'POST',
-        responseUrl: requested.href,
-        capturedAt: new Date().toISOString(),
-      };
+      active.ready = prepareStream(active, reply);
       // The answer continues over the socket: the app keeps "reply in progress" until that part
       // completes (published by publishSocket) or fails (failSocket publishes this part as partial).
       if (active.handoff && !active.socketFailed) return publishSocket(active);
@@ -602,8 +656,9 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
       if (active.socketTimer) clearTimeout(active.socketTimer);
       active.finished = true;
       if (job === active) {
+        const kept = !malformed && recoverPrefix();
         job = null;
-        unavailable(active.version);
+        if (!kept) unavailable(active.version);
       }
     } finally {
       // The observer's branch must not retain an unread body if request validation fails.
@@ -664,8 +719,8 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
       const observed = promise.then((response) => response.clone());
       void observed.catch(() => {});
       const base = cached;
-      invalidate(true);
-      // A reply is streaming: the app waits for it to finish before offering Add.
+      invalidate(true, true);
+      // One transition keeps the previous capture usable while its next reply is streaming.
       post({ kind: 'replying', pageUrl: location.href });
       const active = {
         version: generation,
@@ -775,7 +830,12 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
       (!job.boundId || job.boundId === selected.id) &&
       (!job.replyId || job.replyId === selected.id)
     ) {
+      if (!job.boundId) post({ kind: 'replying', pageUrl: selected.pageUrl });
       job.boundId = selected.id;
+      if (job.replyId === selected.id && !job.assigned) {
+        job.assigned = true;
+        window.dispatchEvent?.(new Event('add-to-claude:assigned-conversation'));
+      }
       // Publish only a final result: the whole POST answer, the socket's, or what a failed socket left.
       const final = !job.handoff || job.socketReady || job.socketFailed;
       if (
@@ -801,6 +861,12 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
     const original = history[name];
     history[name] = function (...args) {
       const before = location.href;
+      // The isolated reader marks the outgoing DOM before the SPA can change its route.
+      try {
+        const next = args[2] == null ? null : new URL(args[2], before);
+        if (next && next.pathname !== location.pathname)
+          window.dispatchEvent?.(new Event('add-to-claude:before-navigation'));
+      } catch {}
       const result = Reflect.apply(original, this, args);
       if (location.href !== before) locationChanged();
       return result;
@@ -808,6 +874,15 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
   }
   addEventListener('popstate', locationChanged);
   addEventListener('pagehide', () => invalidate());
+  addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    const id = surface()?.id;
+    const seen = id && recent.get(id);
+    if (seen) {
+      cached = seen.base;
+      publish(seen.value);
+    }
+  });
 }
 
 /** The extension and browser tests install this same self-contained observer bundle. */

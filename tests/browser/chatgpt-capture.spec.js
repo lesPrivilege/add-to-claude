@@ -1,0 +1,365 @@
+import { test, expect } from '@playwright/test';
+import { bundle } from '../../scripts/build-webkit.js';
+import { createPageObserverScript } from '../../src/page-observer.js';
+
+const url = 'https://chatgpt.com/c/visible';
+const user = '<div data-message-author-role="user" data-message-id="u">Synthetic question</div>';
+const answer = (body) =>
+  `<div data-message-author-role="assistant" data-message-id="a">${body}</div>`;
+const asset =
+  'data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%22120%22%20height=%2280%22%3E%3Crect%20width=%22120%22%20height=%2280%22%20fill=%22red%22/%3E%3C/svg%3E';
+const image = `<img src="${asset}" width="120" height="80" alt="">`;
+const original = {
+  conversation_id: 'visible',
+  title: 'Synthetic chat',
+  current_node: 'a',
+  page_info: { has_previous_page: false },
+  messages: [
+    {
+      id: 'u',
+      author: { role: 'user' },
+      status: 'finished_successfully',
+      content: { content_type: 'text', parts: ['Synthetic question'] },
+    },
+    {
+      id: 'a',
+      author: { role: 'assistant' },
+      status: 'finished_successfully',
+      end_turn: true,
+      content: {
+        content_type: 'text',
+        parts: [
+          '<box>\nOriginal **answer** <Cite ref="turn1search0"/>\n{@script const synthetic = true;}\n</box>',
+        ],
+      },
+      metadata: {
+        search_result_groups: [
+          {
+            entries: [
+              { ref_id: 'turn1search0', url: 'https://example.com/cited', title: 'Cited' },
+              { ref_id: 'turn1search1', url: 'https://example.com/related', title: 'Related' },
+            ],
+          },
+        ],
+      },
+    },
+  ],
+};
+
+async function open(page, html) {
+  const requests = [];
+  await page.addInitScript({
+    content: `
+      globalThis.handoffs = [];
+      globalThis.webkit = { messageHandlers: { handoff: { postMessage: (value) => handoffs.push(value) } } };
+      ${await bundle()}
+      ${createPageObserverScript()}
+    `,
+  });
+  await page.route('https://chatgpt.com/**', (route) => {
+    requests.push(route.request().url());
+    return route.request().isNavigationRequest()
+      ? route.fulfill({
+          contentType: 'text/html',
+          body: `<!doctype html><title>Synthetic chat</title><main>${html}</main>`,
+        })
+      : route.fulfill({ json: original });
+  });
+  await page.goto(url);
+  const current = () => page.evaluate(() => handoffs.findLast((item) => item.kind === 'ready'));
+  return { current, requests };
+}
+
+test('a reopened page with no conversation response captures visible content, links and a streaming image', async ({
+  page,
+}) => {
+  const { current, requests } = await open(
+    page,
+    `
+    ${user}
+    ${answer(`
+      <h2>Streaming preview</h2>
+      <table><tr><th>Case</th><th>Value</th></tr><tr><td>A</td><td>12</td></tr></table>
+      <pre><code class="language-js">const value = 12;</code></pre>
+      <a href="/space/synthetic">Open Space file</a>
+      <a href="javascript:void(0)">Untrusted link label</a>
+      <button data-testid="copy-turn-action-button">Copy</button>
+      <details><summary>Description</summary>collapsed material</details>
+      ${image}
+    `)}
+    <div style="display:none">${answer('nonvisible variant')}</div>
+    <form><textarea>unsent draft</textarea><button data-testid="stop-button">Stop</button></form>
+  `,
+  );
+  await page.waitForTimeout(500);
+  expect(await current()).toBeUndefined();
+  const first = await page.evaluate((url) => addToClaudeStartVisibleExport(url), url);
+  expect(first.verification).toBe('unverified');
+  expect(first.turns).toBe(2);
+  expect(first.markdown).toContain('| A | 12 |');
+  expect(first.markdown).toContain('~~~js\nconst value = 12;');
+  expect(first.markdown).toContain('[Open Space file](<https://chatgpt.com/space/synthetic>)');
+  expect(first.markdown).not.toMatch(
+    /javascript:|unsent draft|nonvisible variant|collapsed material|Copy|data:image/,
+  );
+  expect(first.regions).toEqual([expect.objectContaining({ turn: 2, message: 'a', visual: 1 })]);
+  expect(
+    await page.evaluate(({ url, token }) => addToClaudeFinishVisibleExport(url, token), {
+      url,
+      token: first.token,
+    }),
+  ).toEqual(first.regions);
+  expect(await current()).toBeUndefined();
+  await page.locator('[data-testid="stop-button"]').evaluate((button) => button.remove());
+  await page
+    .locator('[data-message-id="a"]:visible')
+    .evaluate((turn) =>
+      turn.insertAdjacentHTML('beforeend', '<p>Output arrived after reopening.</p>'),
+    );
+  await expect
+    .poll(async () => (await current())?.markdown)
+    .toContain('Output arrived after reopening.');
+  expect((await current()).checks['visible-reply-streaming']).toBeUndefined();
+  expect(requests).toEqual([url]);
+});
+
+test('network Markdown, visible extras, UI source and uncited search sources all survive together', async ({
+  page,
+}) => {
+  const { current, requests } = await open(
+    page,
+    user +
+      answer('<p>Original <strong>answer</strong></p><section>Rendered card value 27</section>'),
+  );
+  await expect.poll(async () => (await current())?.verification).toBe('unverified');
+  await page.evaluate(async () => (await fetch('/backend-api/conversations/visible')).json());
+  await expect.poll(async () => (await current()).markdown).toContain('ChatGPT UI source');
+  const { markdown, verification } = await current();
+  expect(markdown).toContain('Original **answer** [1]');
+  expect(markdown).toContain('### Visible on ChatGPT · unverified');
+  expect(markdown).toContain('Rendered card value 27');
+  expect(markdown).toContain('{@script const synthetic = true;}');
+  expect(markdown).toContain('[Related](<https://example.com/related>)');
+  expect(verification).toBe('partial');
+  expect(requests).toHaveLength(2);
+});
+
+test('a quick SPA route change cannot claim the outgoing DOM; image-only turns still map', async ({
+  page,
+}) => {
+  const { current } = await open(page, '');
+  await page.evaluate((html) => {
+    document.querySelector('main').innerHTML = html;
+    history.pushState(null, '', '/c/next');
+  }, answer('outgoing message'));
+  await page.waitForTimeout(500);
+  expect(await current()).toBeUndefined();
+  await page.locator('main').evaluate((main, html) => {
+    main.innerHTML = html;
+  }, answer(image));
+  await expect.poll(async () => (await current())?.page).toBe('https://chatgpt.com/c/next');
+  const next = await current();
+  expect(next.markdown).toContain('Visible media');
+  expect(next.markdown).not.toContain('outgoing message');
+  const exported = await page.evaluate(() => addToClaudeStartVisibleExport(location.href));
+  expect(exported.regions).toEqual([expect.objectContaining({ turn: 1, message: 'a' })]);
+});
+
+test('a continuously changing reply is compiled only after the stop control disappears', async ({
+  page,
+}) => {
+  const { current } = await open(
+    page,
+    user + answer('First token') + '<button data-testid="stop-button">Stop</button>',
+  );
+  await page.evaluate(() => {
+    const turn = document.querySelector('[data-message-id="a"]');
+    let index = 0;
+    window.syntheticStream = setInterval(() => {
+      turn.textContent = `Visible token ${++index}`;
+    }, 65);
+  });
+  await page.waitForTimeout(1800);
+  expect(await current()).toBeUndefined();
+  await page.evaluate(() => {
+    clearInterval(window.syntheticStream);
+    document.querySelector('[data-testid="stop-button"]').remove();
+  });
+  await expect.poll(async () => (await current())?.markdown).toContain('Visible token');
+  expect(await page.evaluate(() => handoffs.filter(({ kind }) => kind === 'ready').length)).toBe(1);
+});
+
+for (const matchingId of [true, false]) {
+  test(`a settled visible reply covers an open transport with a ${matchingId ? 'matching message' : 'stale branch'}`, async ({
+    page,
+  }) => {
+    const { current, requests } = await open(page, user + answer('Previous reply'));
+    await page.evaluate(async () => (await fetch('/backend-api/conversations/visible')).json());
+    await expect.poll(async () => (await current())?.markdown).toContain('ChatGPT UI source');
+    const readyCount = () =>
+      page.evaluate(() => handoffs.filter(({ kind }) => kind === 'ready').length);
+    // Let the previous conversation's quiet DOM capture settle before starting the next reply.
+    await expect.poll(async () => (await current())?.markdown).toContain('Previous reply');
+    const before = await readyCount();
+    const visibleId = matchingId ? 'a2' : 'displayed-a2';
+    let finish;
+    const endpoint = 'https://chatgpt.com/backend-api/f/conversation';
+    const finalMessage = {
+      ...original.messages[1],
+      id: 'a2',
+      content: { content_type: 'text', parts: ['The **final** answer from the network.'] },
+      metadata: {},
+    };
+    await page.route(endpoint, (route) => {
+      requests.push(route.request().url());
+      finish = () =>
+        route.fulfill({
+          contentType: 'text/event-stream',
+          body: `event: delta_encoding\ndata: "v1"\n\nevent: delta\ndata: ${JSON.stringify({
+            p: '',
+            o: 'add',
+            v: { conversation_id: 'visible', message: finalMessage },
+          })}\n\ndata: [DONE]\n\n`,
+        });
+    });
+    await page.evaluate((visibleId) => {
+      const main = document.querySelector('main');
+      main.insertAdjacentHTML(
+        'beforeend',
+        `
+      <div data-message-author-role="user" data-message-id="u2">Follow-up</div>
+      <div data-message-author-role="assistant" data-message-id="${visibleId}">Pending reply</div>`,
+      );
+      void fetch('/backend-api/f/conversation', {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'next',
+          conversation_id: 'visible',
+          parent_message_id: 'a',
+          messages: [
+            {
+              id: 'u2',
+              author: { role: 'user' },
+              content: { content_type: 'text', parts: ['Follow-up'] },
+            },
+          ],
+        }),
+      }).then((response) => response.text());
+    }, visibleId);
+    await expect.poll(() => Boolean(finish)).toBe(true);
+    await page.waitForTimeout(450);
+    expect(await readyCount()).toBe(before);
+    const mounted = page.locator(`[data-message-id="${visibleId}"]`);
+    await mounted.evaluate((row) => {
+      const main = document.querySelector('main');
+      document.head.insertAdjacentHTML(
+        'beforeend',
+        '<style>.reply-ended { display: none }</style>',
+      );
+      main.insertAdjacentHTML(
+        'beforeend',
+        '<form><button data-testid="stop-button">Stop</button></form>',
+      );
+      let token = 0;
+      window.syntheticStream = setInterval(() => {
+        row.textContent = `The final answer from the network. Mounted widget value ${++token}.`;
+      }, 45);
+    });
+    await page.waitForTimeout(550);
+    expect(await readyCount()).toBe(before);
+
+    await page.evaluate(() => {
+      clearInterval(window.syntheticStream);
+      document
+        .querySelector('[data-testid="stop-button"]')
+        .closest('form')
+        .classList.add('reply-ended');
+    });
+    await expect
+      .poll(async () => (await current())?.checks['visible-final-response-pending'])
+      .toBe(1);
+    const fallback = await current();
+    expect(fallback.verification).toBe('unverified');
+    expect(fallback.markdown).toContain('Mounted widget value');
+    expect(fallback.markdown).toContain('ChatGPT UI source');
+    expect(await readyCount()).toBe(before + 1);
+
+    await finish();
+    await expect
+      .poll(async () => (await current())?.markdown)
+      .toContain('The **final** answer from the network.');
+    expect((await current()).checks['visible-final-response-pending']).toBeUndefined();
+    expect((await current()).markdown).toContain('ChatGPT UI source');
+    await page.waitForTimeout(550);
+    expect((await current()).markdown).toContain('The **final** answer from the network.');
+    expect((await current()).markdown.includes('Mounted widget value')).toBe(matchingId);
+    expect(await readyCount()).toBe(before + 2);
+
+    const conversationEndpoint = 'https://chatgpt.com/backend-api/conversations/visible';
+    await page.route(conversationEndpoint, (route) => {
+      requests.push(route.request().url());
+      return route.fulfill({
+        json: {
+          ...original,
+          current_node: 'a2',
+          messages: [
+            ...original.messages,
+            {
+              ...original.messages[0],
+              id: 'u2',
+              content: { content_type: 'text', parts: ['Follow-up'] },
+            },
+            finalMessage,
+          ],
+        },
+      });
+    });
+    await page.evaluate(async (endpoint) => (await fetch(endpoint)).json(), conversationEndpoint);
+    await expect
+      .poll(async () => (await current())?.markdown)
+      .toContain('source: response.mapping');
+    expect((await current()).markdown).toContain('The **final** answer from the network.');
+    expect((await current()).markdown.includes('Mounted widget value')).toBe(matchingId);
+
+    await mounted.evaluate((row) => {
+      row.setAttribute('data-message-id', 'a3');
+      row.textContent = 'Another visible branch';
+    });
+    await expect.poll(async () => (await current())?.markdown).toContain('Another visible branch');
+    expect((await current()).verification).toBe('unverified');
+    expect(requests).toEqual([url, conversationEndpoint, endpoint, conversationEndpoint]);
+  });
+}
+
+test('back navigation does not publish the outgoing view under the restored route', async ({
+  page,
+}) => {
+  const { current } = await open(page, '');
+  await page.evaluate((html) => {
+    history.pushState(null, '', '/c/next');
+    document.querySelector('main').innerHTML = html;
+    history.back();
+  }, answer('outgoing view on Next'));
+  await expect(page).toHaveURL(url);
+  await page.waitForTimeout(500);
+  expect(await current()).toBeUndefined();
+  await page.locator('main').evaluate((main, html) => {
+    main.innerHTML = html;
+  }, answer('Restored visible'));
+  await expect.poll(async () => (await current())?.markdown).toContain('Restored visible');
+});
+
+test('restoring the mounted document republishes its capture without a request', async ({
+  page,
+}) => {
+  const { current, requests } = await open(page, user + answer('Still mounted'));
+  await expect.poll(async () => (await current())?.markdown).toContain('Still mounted');
+  await page.evaluate(() => {
+    dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  await expect
+    .poll(() => page.evaluate(() => handoffs.filter(({ kind }) => kind === 'ready').length))
+    .toBe(2);
+  expect(requests).toEqual([url]);
+});

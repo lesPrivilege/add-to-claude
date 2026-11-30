@@ -129,6 +129,13 @@ function turnBody(turn, files, marks = null) {
   if (turn.contentFidelity !== 'original-markdown')
     out.push(`_Content: ${headingText(turn.contentFidelity)}_`);
   out.push('', turn.code ? projectCode(turn.code) : turn.markdown);
+  if (turn.renderedMarkdown)
+    out.push('', '### Visible on ChatGPT · unverified', '', turn.renderedMarkdown);
+  if (turn.uiSource?.length) {
+    out.push('', '### ChatGPT UI source');
+    for (const sourceText of turn.uiSource)
+      out.push('', projectCode({ language: 'text', sourceText }));
+  }
   if (turn.citations.length) {
     out.push('', '### References', '');
     // Numbered as the text's [n] marks.
@@ -146,6 +153,33 @@ function turnBody(turn, files, marks = null) {
   return out;
 }
 
+function describeTurn(turn, position, files, body, hash) {
+  let preview = '';
+  let length = 0;
+  let space = false;
+  for (const character of turn.code?.sourceText ?? turn.markdown) {
+    if (/\s/u.test(character)) {
+      space = length > 0;
+      continue;
+    }
+    length += space ? 2 : 1;
+    preview += space ? ` ${character}` : character;
+    if (length > 80) {
+      preview = `${[...preview].slice(0, 79).join('')}…`;
+      break;
+    }
+    space = false;
+  }
+  return {
+    id: turn.id,
+    role: turn.role,
+    position,
+    preview,
+    files: files.map((file) => file.id),
+    sha256: hash(`${turn.role}\n${body.join('\n')}`),
+  };
+}
+
 /**
  * What the app needs to offer turns one by one, in source order: id, role, 1-based position, a
  * one-line preview of at most 80 characters, the files it carries, and the SHA-256 of its projected
@@ -154,18 +188,11 @@ function turnBody(turn, files, marks = null) {
  */
 export function describeTurns(input, hash) {
   const model = validateConversation(input);
+  const byTurn = new Map(model.turns.map((turn) => [turn.id, []]));
+  for (const file of model.attachments) byTurn.get(file.turnId)?.push(file);
   return model.turns.map((turn, index) => {
-    const files = model.attachments.filter((file) => file.turnId === turn.id);
-    const flat = (turn.code ? turn.code.sourceText : turn.markdown).replace(/\s+/gu, ' ').trim();
-    const characters = [...flat];
-    return {
-      id: turn.id,
-      role: turn.role,
-      position: index + 1,
-      preview: characters.length > 80 ? `${characters.slice(0, 79).join('')}…` : flat,
-      files: files.map((file) => file.id),
-      sha256: hash(`${turn.role}\n${turnBody(turn, files).join('\n')}`),
-    };
+    const files = byTurn.get(turn.id);
+    return describeTurn(turn, index + 1, files, turnBody(turn, files), hash);
   });
 }
 
@@ -180,9 +207,10 @@ export function describeTurns(input, hash) {
  *
  * `lines`, when given, receives where each file line and each check line lands (0-based line numbers):
  * `lines.files` by attachment id and `lines.checks` by issue message, so the app can replace exactly
- * those; and the projection's own selection as `lines.selection` (see selectTurns).
+ * those; and the projection's own selection as `lines.selection` (see selectTurns). With
+ * `hashTurn`, reuse the projected bodies for `lines.turnList`.
  */
-export function projectMarkdown(input, lines = null, { turnIds = null, note = '' } = {}) {
+export function projectMarkdown(input, lines = null, { turnIds = null, note = '', hashTurn } = {}) {
   const model = validateConversation(input);
   if (note && !SCOPE_NOTES.includes(note)) throw new TypeError('Unknown scope note.');
   const chosen = selectTurns(model, turnIds);
@@ -219,14 +247,18 @@ export function projectMarkdown(input, lines = null, { turnIds = null, note = ''
   const files = new Map(chosen.turns.map((turn) => [turn.id, []]));
   const loose = [];
   for (const file of chosen.attachments) (files.get(file.turnId) ?? loose).push(file);
+  const turnList = lines && hashTurn ? [] : null;
   for (const turn of chosen.turns) {
+    const position = chosen.positions.get(turn.id);
     out.push(
       '',
-      `## Turn ${chosen.positions.get(turn.id)} — ${turn.role === 'user' ? 'User' : 'Assistant'}`,
+      `## Turn ${position} — ${turn.role === 'user' ? 'User' : 'Assistant'}`,
       comment(`source: ${turn.sourceLocators.join(', ')}`),
     );
     const fileMarks = [];
-    const body = turnBody(turn, files.get(turn.id), fileMarks);
+    const turnFiles = files.get(turn.id);
+    const body = turnBody(turn, turnFiles, fileMarks);
+    if (turnList) turnList.push(describeTurn(turn, position, turnFiles, body, hashTurn));
     for (const [fileId, offset] of fileMarks) marks.push(['files', fileId, out.length + offset]);
     out.push(...body);
   }
@@ -238,16 +270,22 @@ export function projectMarkdown(input, lines = null, { turnIds = null, note = ''
     }
   }
   if (lines) {
-    // Elements may hold several lines (a turn's Markdown); convert element indexes to line numbers.
-    const start = [];
-    for (let index = 0, line = 0; index < out.length; index++) {
-      start.push(line);
-      line += out[index].split('\n').length;
-    }
+    // Convert offsets to line numbers, scanning only as far as the last file or check.
     lines.files = new Map();
     lines.checks = new Map();
-    for (const [kind, key, index] of marks) lines[kind].set(key, start[index]);
+    let index = 0;
+    let line = 0;
+    for (const [kind, key, end] of marks) {
+      for (; index < end; index++) {
+        line++;
+        const text = out[index];
+        for (let next = text.indexOf('\n'); next !== -1; next = text.indexOf('\n', next + 1))
+          line++;
+      }
+      lines[kind].set(key, line);
+    }
     lines.selection = chosen;
+    if (turnList) lines.turnList = turnList;
   }
   return `${out.join('\n')}\n`;
 }

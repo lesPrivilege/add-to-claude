@@ -51,13 +51,17 @@ _Content: partial_                                   ← only when the turn is n
 
 The arrows and what follows them are annotations, not part of the text. Lines with no blank between them are written that way: the header lines run together, and a turn's heading, source comment and content note do too.
 
+## Visible chat export
+
+The panel camera saves `conversation.md` and any visible image crops into a folder the user chooses. The Markdown starts with an image index linked by relative filenames such as `turn-2-image-1.png`. Each entry records the turn number, source message ID and visual position. Crops show the visible pixels, including the effects of clipping by the page. When no image matches a captured turn, the export contains Markdown only.
+
 ## Lines and sections
 
 - **Title.** The conversation's title, on one line, with `<` and `>` escaped.
 - **Source line.** The source URL, the total number of turns in the conversation, and the verification of what this text carries:
   - `verified` means every turn is original Markdown and nothing needs review.
   - `partial` means something needs review: a content check applies, a turn is not original Markdown, a file is not available locally, or the source could not be complete (a reply read over the WebSocket, or a streamed reply that did not finish).
-  - `unverified` means the source was a page snapshot rather than ChatGPT's own data, so nothing could be checked.
+  - `unverified` means the output includes turns established only by a page snapshot. Older turns, hidden sources and reply completion may be unknown.
 - **Scope line.** Present only for some of the turns. It reads one of:
   - `Turn N of M`
   - `Turns A–B of M`
@@ -72,9 +76,9 @@ The arrows and what follows them are annotations, not part of the text. Lines wi
   - The role is `User` or `Assistant`.
   - One turn is one side of an exchange: assistant messages in a row form one turn (a note before a tool call, then the answer), and its source comment lists each message.
   - A structured-code turn is a fenced block with its language. A language that is not a plain identifier goes on a `Language:` line above the fence instead.
-- **Turn body.** The original Markdown where the source has it. ChatGPT's own rendering markup is read as the Markdown its Copy button gives. Hidden reasoning and tool traffic are left out.
+- **Turn body.** The original Markdown where the source has it. ChatGPT rendering markup is projected to readable text. A **ChatGPT UI source** section keeps recognized layout and widget source in a text fence. A **Visible on ChatGPT · unverified** section can carry matched rendered content missing from that source. Hidden reasoning and tool traffic are left out.
 - **Citations.** `[n]` refers to item n of the turn's References. `[1, 2]` is several sources. `[?]` is a citation that matched no source; a content check says so.
-- **References.** A numbered list per turn, each `n. [title](<url>)`, the URL in angle brackets. The sources cited in the text come first, in order of first mention.
+- **References.** A numbered list per turn, each `n. [title](<url>)`, the URL in angle brackets. The sources cited in the text come first, in order of first mention. Other captured source links follow.
 - **Files.** One line per file: its name, then a status:
   - `download-needed` (the text holds a reference only);
   - `inaccessible`;

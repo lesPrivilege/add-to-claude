@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import { bundle } from '../scripts/build-webkit.js';
 import { compile } from '../src/compile.js';
+import { describeShape } from '../src/shape.js';
 
 const body = JSON.stringify({
   conversation_id: 'one',
@@ -50,7 +51,7 @@ async function run() {
   context.webkit = { messageHandlers: { handoff: { postMessage: (value) => posted.push(value) } } };
   context.addEventListener = (type, fn) => type === 'message' && listeners.add(fn);
   context.removeEventListener = (type, fn) => listeners.delete(fn);
-  context.location = { origin: 'https://chatgpt.com' };
+  context.location = { origin: 'https://chatgpt.com', pathname: '/c/one' };
   vm.runInContext('globalThis.window = globalThis; globalThis.top = globalThis;', context);
   vm.runInContext(await bundle(), context);
   const self = vm.runInContext('window', context);
@@ -67,7 +68,13 @@ test('the bundled bridge posts exactly what the compiler module produces', async
   const { posted, offer, send } = await run();
   offer();
   send(packet);
-  assert.equal(posted.length, 1);
+  assert.equal(posted.length, 2);
+  // Then the conversation's structure for diagnostics, without text.
+  assert.deepEqual(JSON.parse(JSON.stringify(posted[1])), {
+    kind: 'shape',
+    page: packet.pageUrl,
+    lines: describeShape(packet.body),
+  });
   const { kind, page, ...rest } = posted[0];
   assert.equal(kind, 'ready');
   assert.equal(page, packet.pageUrl);
@@ -87,9 +94,14 @@ test('the bridge sends exactly the shared contract fixture the app is tested aga
     await readFile(new URL('./fixtures/bridge-messages.json', import.meta.url), 'utf8'),
   );
   const { posted, offer, send, context } = await run();
+  context.location.pathname = new URL(fixture.packet.pageUrl).pathname;
   offer();
   send(fixture.packet);
-  assert.deepEqual(JSON.parse(JSON.stringify(posted)), [fixture.ready]);
+  assert.deepEqual(JSON.parse(JSON.stringify(posted[0])), fixture.ready);
+  assert.deepEqual(
+    posted.map((value) => value.kind),
+    ['ready', 'shape'],
+  );
   context.request = fixture.project;
   const result = vm.runInContext(
     'addToClaudeProject(request.page, request.turns, request.note)',

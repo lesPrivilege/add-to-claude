@@ -19,7 +19,10 @@ const order = [
   'import',
   'paged-conversation',
   'chatgpt-response',
+  'chatgpt-dom',
+  'chatgpt-capture',
   'compile',
+  'shape',
   'bridge',
 ];
 

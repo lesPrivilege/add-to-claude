@@ -204,7 +204,7 @@ final class HandoffBar: NSViewController {
             sourceDetail.stringValue = "Open or start a chat above."
         case .replying:
             sourceTitle.stringValue = "Reply in progress"
-            sourceDetail.stringValue = "Add when it finishes. If it stops partway, open the conversation again once it is complete."
+            sourceDetail.stringValue = "Waiting for the final reply."
         case .unavailable(let reason):
             sourceTitle.stringValue = "Conversation unavailable"
             sourceDetail.stringValue = reason
@@ -213,16 +213,19 @@ final class HandoffBar: NSViewController {
             // A terminal gets a file, so only a composer is held to the 2 MB a message box takes.
             let tooLong = terminal == nil && prepared.markdown.utf8.count > maximumTextBytes
             sourceDetail.stringValue = "\(prepared.turns) turns · \(prepared.files) file\(prepared.files == 1 ? "" : "s")"
-                + (replying ? " · reply in progress, not included" : "")
+                + (replying ? " · reply in progress" : "")
                 + (tooLong ? " · too long for one Add: choose turns or save" : "")
         }
         sourceTitle.toolTip = prepared?.page
         sourceDetail.toolTip = sourceDetail.stringValue
         if case .ready(_, true) = source {
-            sourceDetail.toolTip = "A reply is streaming. Add, Copy and Save use the conversation as last read, without that reply; the bar refreshes when it finishes."
+            sourceDetail.toolTip = "Add, Copy and Save use the previous capture while the reply is running. Use Export Visible Chat for a snapshot now."
         }
         if let prepared {
             if prepared.verification == "verified" { tag.show("Verified", glyph: "done", dashed: false) }
+            else if prepared.verification == "unverified" {
+                tag.show("Unverified", glyph: "unverified", dashed: true, help: prepared.issues.joined(separator: "\n"))
+            }
             else { tag.show("Partial", glyph: "unverified", dashed: true, help: prepared.issues.joined(separator: "\n")) }
         }
         tag.isHidden = prepared == nil
@@ -782,6 +785,10 @@ final class HandoffBar: NSViewController {
     func filesChanged(_ message: String?) {
         if let message { say(message, glyph: "done", result: true) }
         render()
+    }
+
+    func imageExportStatus(_ message: String, success: Bool) {
+        say(message, glyph: success ? "done" : "error", result: true)
     }
 
     @objc private func copyMarkdown() {

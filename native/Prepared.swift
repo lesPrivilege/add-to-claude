@@ -56,7 +56,7 @@ func parseReady(_ body: [String: Any], page: String) -> Prepared? {
     // Native UTF-8 storage: the bar reads its byte count on each render, which is then not a walk.
     markdown.makeContiguousUTF8()
     guard markdown.utf8.count <= maximumMarkdownBytes,
-          let attachments = parseAttachments(body["attachments"], lineCount: lineCount(markdown)),
+          let attachments = parseAttachments(body["attachments"], markdown: markdown),
           let turnList = parseTurnList(body["turnList"]), turnList.count == body["turns"] as? Int else { return nil }
     return Prepared(revision: UUID(), page: page, markdown: markdown,
                     title: safeLabel(body["title"] as? String ?? "ChatGPT conversation", limit: 120),
@@ -72,7 +72,7 @@ func parseReady(_ body: [String: Any], page: String) -> Prepared? {
 func parseProjection(_ body: [String: Any], turns: Int) -> ProjectedText? {
     guard let markdown = body["markdown"] as? String, markdown.utf8.count <= maximumMarkdownBytes,
           body["selectedTurns"] as? Int == turns,
-          let attachments = parseAttachments(body["attachments"], lineCount: lineCount(markdown)),
+          let attachments = parseAttachments(body["attachments"], markdown: markdown),
           let verification = body["verification"] as? String else { return nil }
     return ProjectedText(markdown: markdown, attachments: attachments, verification: verification,
                          verifiedWithFiles: body["verifiedWithFiles"] as? Bool ?? false, checks: parseChecks(body["checks"]))
@@ -84,8 +84,10 @@ func lineCount(_ text: String) -> Int {
 }
 
 /// Reads a compiler result's file list; nil when any entry is malformed or points outside the text.
-func parseAttachments(_ value: Any?, lineCount: Int) -> [Attachment]? {
+func parseAttachments(_ value: Any?, markdown: String) -> [Attachment]? {
     guard let files = value as? [[String: Any]], files.count <= 1000 else { return nil }
+    guard !files.isEmpty else { return [] }
+    let lineCount = lineCount(markdown)
     var result: [Attachment] = []
     for file in files {
         guard let key = file["key"] as? String, let id = file["id"] as? String, let line = file["line"] as? Int,
@@ -154,6 +156,16 @@ enum SourceState {
         return nil
     }
 
+    /// The case alone, for the log.
+    var name: String {
+        switch self {
+        case .waiting: return "waiting"
+        case .replying: return "replying"
+        case .ready(_, let replying): return replying ? "ready-replying" : "ready"
+        case .unavailable: return "unavailable"
+        }
+    }
+
     /// The page said its data changed (`changed`) or a reply started (`replying`) on `page`. The last
     /// ready preparation of that same page stays until the next one arrives; anything else waits.
     func updating(_ kind: String, on page: String) -> SourceState {
@@ -201,6 +213,7 @@ struct FileRow {
 /// Each saved file's line points at its local copy, and a "download this file" check goes once
 /// every file it was about has a copy. When only the files kept it partial, it reads verified.
 func linkFiles(_ prepared: Prepared, copies: [String: (path: URL, sha256: String)]) -> (String, String) {
+    guard !prepared.attachments.isEmpty else { return (prepared.markdown, "") }
     var lines = prepared.markdown.components(separatedBy: "\n")
     var linked = Set<String>(), dropped = Set<Int>()
     for file in prepared.attachments where lines.indices.contains(file.line) {
@@ -221,7 +234,7 @@ func linkFiles(_ prepared: Prepared, copies: [String: (path: URL, sha256: String
     if total > 0, linked.count == total, prepared.verifiedWithFiles, let source = lines.firstIndex(where: { $0.hasPrefix("Source: ") }) {
         lines[source] = lines[source].replacingOccurrences(of: " · verification: partial", with: " · verification: verified")
     }
-    return (lines.joined(separator: "\n"), total == 0 ? "" : linked.count == total ? "\(total) file\(total == 1 ? "" : "s") linked."
+    return (lines.joined(separator: "\n"), linked.count == total ? "\(total) file\(total == 1 ? "" : "s") linked."
             : "\(linked.count) of \(total) files linked; the rest are references (download them from the Files list).")
 }
 

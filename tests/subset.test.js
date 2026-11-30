@@ -198,6 +198,8 @@ test('unknown notes, empty choices and foreign turn ids are refused', () => {
 test('turn metadata: role, position, short preview, files, and a hash of the body without its number', () => {
   const model = conversation();
   model.turns[0].markdown = `Long ${'word '.repeat(40)}end`;
+  model.turns[4].markdown = `\t${'文'.repeat(78)}\n\n😀\u00a0`;
+  model.turns[5].markdown = `${'文'.repeat(78)} \t😀x`;
   const turns = describeTurns(model, sha256Hex);
   assert.deepEqual(
     turns.map((turn) => [turn.id, turn.role, turn.position]),
@@ -212,6 +214,8 @@ test('turn metadata: role, position, short preview, files, and a hash of the bod
   );
   assert.ok([...turns[0].preview].length <= 80 && turns[0].preview.endsWith('…'));
   assert.equal(turns[1].preview, 'An answer over two lines.');
+  assert.equal(turns[4].preview, `${'文'.repeat(78)} 😀`);
+  assert.equal(turns[5].preview, `${'文'.repeat(78)} …`);
   assert.deepEqual(turns[3].files, ['1:file-chart']);
   assert.match(turns[0].sha256, /^[a-f0-9]{64}$/u);
   // Same text in another position: same hash. Edited text: another hash.
@@ -266,7 +270,7 @@ async function bridge() {
   context.webkit = { messageHandlers: { handoff: { postMessage: (value) => posted.push(value) } } };
   context.addEventListener = (type, fn) => (listener = fn);
   context.removeEventListener = () => {};
-  context.location = { origin: 'https://chatgpt.com' };
+  context.location = { origin: 'https://chatgpt.com', pathname: '/c/four' };
   vm.runInContext('globalThis.window = globalThis; globalThis.top = globalThis;', context);
   vm.runInContext(await bundle(), context);
   const port = {};

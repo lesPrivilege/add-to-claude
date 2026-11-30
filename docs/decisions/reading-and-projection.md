@@ -21,7 +21,9 @@ Choices a well-meant pull request could undo. Each says what was decided, why, a
   - The project's rules forbid background history scraping.
   - Requests the page did not make are the kind a service notices.
   - A passive reader cannot load more than the user chose to open.
-- **Cost, accepted.** A long reply that finishes while the page is not streaming it, such as a long task, needs the reload button (⌘R) before Add sees it. A better signal is welcome; an automatic re-fetch is not, unless it keeps to this decision.
+- **Update (2026-11-27).** The isolated reader can also read the mounted chat without another request. Normal Add, Preview, Copy and Save update on final network output or a paused DOM after the visible stop control disappears. Interrupted transport can publish a valid prefix as partial. The header camera explicitly exports the mounted content and mapped image crops during an ongoing or stalled reply.
+- **Update (2026-11-30).** The previous capture stays usable while its conversation replies. When the reader has seen a visible stop control for a pending reply and that control goes away, the reader can publish the settled DOM with a check that the final network reply is outstanding. Final network evidence takes precedence and keeps supplemental rendered text matched by message ID and role. An unchanged fallback cannot select another branch after that final response. A later change in the mounted turns can still select the branch the user is viewing.
+- **Performance.** The page adapter accumulates deltas in memory and builds the full hand-off at a terminal state. Token mutations invalidate affected DOM rows without serializing the conversation. During a burst the reader coalesces the checks for the stop control. Markdown and per-turn hashes share one projection pass. Existing network and Markdown limits bound the hand-off. Authenticated long-chat CPU, peak memory and time from completion to ready need measurement before further architecture decisions.
 - Code: `src/page-observer.js`. Tests: `tests/page-observer.test.js`.
 
 ## 3. Citations are marked by position, never by rewriting text

@@ -40,7 +40,7 @@ ChatGPT changing the shape of its data is the main way this tool goes wrong with
 | Laid-out answers: `box`, `row`, `grid`, `text`, `caption`, `badge`, form controls, `icon`, `divider`, `AsyncImage`, `Entity`, `Link`, `Cite`, read flush left in reading order | `chatgpt-markup.js` | `chatgpt-markup.test.js` | 2026-10-16    |
 | `WritingBlock`, keeping its Markdown indentation                                                                                                                               | `chatgpt-markup.js` | `chatgpt-markup.test.js` | 2026-10-16    |
 | Inline SVG, kept whole in a fenced block                                                                                                                                       | `chatgpt-markup.js` | `chatgpt-markup.test.js` | 2026-10-16    |
-| A scripted widget's template lines (`{@…}`, `{#each}`, lone bound values), dropped and flagged                                                                                 | `chatgpt-markup.js` | `chatgpt-markup.test.js` | 2026-10-16    |
+| A scripted widget's template lines (`{@…}`, `{#each}`, lone bound values), omitted from the readable body and retained in fenced UI source                                     | `chatgpt-markup.js` | `chatgpt-markup.test.js` | 2026-10-16    |
 | `MemoryCite`, dropped with the space before it                                                                                                                                 | `chatgpt-markup.js` | `chatgpt-markup.test.js` | 2026-10-17    |
 
 ## Files
@@ -54,5 +54,5 @@ ChatGPT changing the shape of its data is the main way this tool goes wrong with
 ## Known and not handled
 
 - A long paste that ChatGPT turns into an unnamed attachment: listed as "…" and not downloaded.
-- A scripted widget's lines that mix text with bound values (`**{c.id} · {c.title}**`): kept, with the widget check raised.
+- A scripted widget's bound values can remain unresolved in the readable body. The original template is available under ChatGPT UI source.
 - Unknown tags in prose are left as written and are not counted, since an answer may legitimately show a tag outside a code span.

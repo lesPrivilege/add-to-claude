@@ -115,6 +115,9 @@ export function createChatGPTStream({ expectedConversationId = null, maxMessages
     get conversationId() {
       return conversationId;
     },
+    get messageCount() {
+      return messages.size;
+    },
     get handoff() {
       return handoff ? { ...handoff } : null;
     },

@@ -440,8 +440,9 @@ test('a laid-out answer unwraps its tags and resolves Cite refs through the sear
   assert.equal(answer.markdown, '**1. Field Notes**\n[Site](https://example.com/notes) [1]');
   assert.deepEqual(
     answer.citations.map((item) => item.url),
-    ['https://example.com/review'],
+    ['https://example.com/review', 'https://example.com/uncited'],
   );
+  assert.match(projectMarkdown(model), /### ChatGPT UI source\n\n```text\n<box gap=\{3\}>/u);
   assert.equal(model.verification.status, 'verified');
 });
 
@@ -582,4 +583,26 @@ test('citation marks never rewrite other text, whatever characters it holds', ()
     evidence,
   );
   assert.equal(user.turns[0].markdown, `see ${odd} here`);
+});
+
+test('an image left out of the text still hands over its source, and is never read as verified', () => {
+  const answer = (text, content_references) => {
+    const value = fixture();
+    value.mapping.a.message.content.parts = [text];
+    value.mapping.a.message.metadata = { content_references };
+    return read(value);
+  };
+  const group = {
+    type: 'image_group',
+    items: [{ url: 'https://example.com/case', title: 'Case study', refs: ['turn1image0'] }],
+  };
+  const shown = answer('Before <AsyncImage ref="turn1image0"/> after.', [group]);
+  assert.match(projectMarkdown(shown), /\[Case study\]\(<https:\/\/example\.com\/case>\)/u);
+  assert.equal(shown.verification.status, 'partial');
+  const unmarked = answer('No mark in the text.', [{ type: 'image_group' }]);
+  assert.equal(unmarked.verification.status, 'partial');
+  assert.deepEqual(
+    unmarked.verification.issues.map((issue) => issue.code),
+    ['omitted-inline-content'],
+  );
 });

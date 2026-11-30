@@ -34,6 +34,7 @@ What Add to Claude trusts, what it does not, and what each boundary checks. It c
 
 ## Accepted risks
 
+- **Visible image export.** The camera action reads the current page and captures one WebKit viewport in memory. The app checks the route and the selected media regions before and after the snapshot. It writes only turn-mapped crops and the matching Markdown after the user chooses a folder. Crop pixels are page-controlled.
 - **Page-shaped content.** A hostile ChatGPT page can make the hand-off say anything, as the conversation itself can. The guarantee is that it stays text, reaches only the chosen target, and is never sent. Whether to act on it is the receiver's call, which is why quoted instructions arrive as material.
 - **The clipboard for a terminal.** Add replaces the clipboard with the one line and does not restore it, since the user is about to paste it.
 - **The clipboard during the paste fallback.** For a moment the conversation is on the general clipboard. If the paste cannot be confirmed, it stays there so the user can paste it by hand, and the bar says so.

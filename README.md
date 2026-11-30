@@ -26,7 +26,9 @@ Today the source is ChatGPT. The destination can be any app with a text box, or 
 ### Features
 
 - **The panel.** Click the menu-bar icon and ChatGPT opens under it, with its own login that survives restarts. Hiding the panel keeps the page, so a reply keeps streaming. Unless you pin it, the panel hides when you click into another app; a file dragged from Finder onto the chat keeps it open.
-- **The bar.** Under the chat, a thin bar shows the open conversation (turns, files, Verified or Partial), Preview, Copy and Save, the files list, a picker of open windows, and **Add to {app}**.
+- **The bar.** Under the chat, a thin bar shows the open conversation (turns, files and verification), Preview, Copy and Save, the files list, a picker of open windows, and **Add to {app}**.
+- **Capture.** While a reply runs, the bar keeps the previous capture for that conversation. When ChatGPT's reply control disappears and the page settles, the visible reply can appear as Unverified while the app waits for the final network response. An already rendered page can also supply a capture without reloading. If a connection fails, a valid network prefix can appear as Partial. Known smart UI source is kept as fenced text, with source links under References.
+- **Export Visible Chat.** The camera button saves Markdown and the visible portions of images, canvas content and supported visuals that map to a captured turn. A reply can still be running. The Markdown links to the PNGs by turn.
 - **Add.**
   - Files first: the conversation's files are downloaded into a folder for that conversation.
   - Then the text: every turn, with its role, original Markdown, references and each file's local path and SHA-256, goes into the end of the chosen message box.
@@ -80,9 +82,9 @@ A terminal may be showing a shell rather than an agent, so it never receives the
 
 > Add to Claude is an independent tool, not affiliated with or approved by OpenAI or Anthropic. It reads the ChatGPT page you have open through your own session; check that this fits the terms that apply to your account.
 
-0.8.0 is a technical beta, published as a pre-release, for Apple silicon Macs on macOS 14 or later. It is signed with the author's own certificate, not an Apple Developer ID, and not notarized, so macOS asks once before the first launch.
+0.8.1 is a technical beta, published as a pre-release, for Apple silicon Macs on macOS 14 or later. It uses the author's local signing certificate. macOS asks for approval on first launch.
 
-1. Download `add-to-claude-0.8.0.zip` from [Releases](https://github.com/lesPrivilege/add-to-claude/releases), check its SHA-256 against the release notes, unzip it and move **Add to Claude** to Applications.
+1. Download `add-to-claude-0.8.1.zip` from [Releases](https://github.com/lesPrivilege/add-to-claude/releases), check its SHA-256 against the release notes, unzip it and move **Add to Claude** to Applications.
 2. Open it. macOS refuses the first time; go to System Settings → Privacy & Security, choose **Open Anyway** for Add to Claude, and confirm.
 3. Sign in to ChatGPT in the panel, then choose **Allow…** in the bar for Accessibility (step 2 of [Building and setting up](#building-and-setting-up)). Later releases signed with the same certificate keep that permission.
 
@@ -151,7 +153,9 @@ Add to Claude 把这个按钮找了回来，并让它能去更多地方。聊天
 ### 功能
 
 - **面板。** 点击菜单栏图标，ChatGPT 在图标下方展开；登录状态独立于浏览器，重启后仍在。收起面板不会丢掉页面，正在生成的回复会继续。除非固定，点进其他应用时面板会自动收起；从访达把文件拖到聊天里时面板保持打开。
-- **底栏。** 聊天下方的细栏显示当前对话（轮数、文件、Verified 或 Partial），提供 Preview、Copy、Save、文件列表、已打开窗口的选择器，以及 **Add to {应用}**。
+- **底栏。** 聊天下方的细栏显示当前对话（轮数、文件和验证状态），提供 Preview、Copy、Save、文件列表、已打开窗口的选择器，以及 **Add to {应用}**。
+- **捕获。** 回复生成期间，底栏保留同一会话的上次捕获。ChatGPT 的停止按钮消失且页面稳定后，即使最终网络回复还没到，底栏也可先提供标为 Unverified 的可见内容。重新打开已经渲染的页面时也可以直接捕获。连接中断后，有效的网络前缀可标为 Partial。已识别的智能 UI 源码保留在代码块里，来源链接列在 References。
+- **导出可见对话。** 相机按钮保存 Markdown，以及能映射到轮次的可见图片、画布和受支持的图形裁片。生成途中也可以导出。Markdown 按轮次链接到对应的 PNG。
 - **Add。**
   - 先处理文件：对话中的文件下载到这段对话专属的文件夹。
   - 再写入文字：每一轮连同角色、原始 Markdown、引用，以及每个文件的本地路径和 SHA-256，追加到所选输入框的末尾。
@@ -205,9 +209,9 @@ Add to Claude 把这个按钮找了回来，并让它能去更多地方。聊天
 
 > Add to Claude 是独立工具，与 OpenAI 或 Anthropic 无关联，也未获其认可。它通过你自己的会话读取你打开的 ChatGPT 页面；请自行确认这符合你账号适用的条款。
 
-0.8.0 是面向 Apple 芯片 Mac（macOS 14 或更高版本）的技术测试版，以 pre-release 形式发布。它用作者自己的证书签名，不是 Apple 开发者 ID，也未经公证，所以第一次打开前 macOS 会询问一次。
+0.8.1 是面向 Apple 芯片 Mac（macOS 14 或更高版本）的技术测试版，以 pre-release 形式发布。它用作者的本地证书签名，首次打开时 macOS 会要求确认。
 
-1. 从 [Releases](https://github.com/lesPrivilege/add-to-claude/releases) 下载 `add-to-claude-0.8.0.zip`，与发布说明核对 SHA-256，解压后把 **Add to Claude** 移到“应用程序”。
+1. 从 [Releases](https://github.com/lesPrivilege/add-to-claude/releases) 下载 `add-to-claude-0.8.1.zip`，与发布说明核对 SHA-256，解压后把 **Add to Claude** 移到“应用程序”。
 2. 打开它。第一次会被拒绝；到系统设置 → 隐私与安全性，为 Add to Claude 选择 **仍要打开**，再确认。
 3. 在面板里登录 ChatGPT，然后点击底栏的 **Allow…** 开启辅助功能（见「构建与设置」第 2 步）。之后用同一证书签名的版本会保留这项授权。
 

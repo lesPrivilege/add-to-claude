@@ -17,6 +17,7 @@ import {
   citationSources,
   messageCitations,
   numberCitations,
+  hasImageGroup,
 } from './export-citations.js';
 import { attachmentList, sandboxLinks, settleAttachments } from './export-files.js';
 
@@ -177,8 +178,9 @@ export function importConversation(raw, id, leafId) {
     const readable =
       role === 'assistant' && content.content_type !== 'code'
         ? readableMarkdown(raw, marker.mark)
-        : { markdown: raw, cites: [], omitted: 0, unreadable: 0 };
+        : { markdown: raw, cites: [], images: [], omitted: 0, unreadable: 0 };
     const { markdown, marks } = marker.extract(readable.markdown);
+    const uiSource = readable.hasUISource ? [raw] : [];
     let code;
     if (content.content_type === 'code') {
       code = {
@@ -246,14 +248,21 @@ export function importConversation(raw, id, leafId) {
         `${base}.message.content:text-offset-${link.offset}`,
         nodeId,
       );
-    const citations = messageCitations(metadata, base, readable.cites, sources, issue);
+    const citations = messageCitations(
+      metadata,
+      base,
+      readable.cites,
+      sources,
+      issue,
+      readable.images,
+    );
     if (readable.unreadable)
       issue(
         'unreadable-markup',
         "Some of ChatGPT's inline markup could not be read and is kept as written. Review the original turn.",
         `${base}.message.content`,
       );
-    if (readable.omitted)
+    if (readable.omitted || hasImageGroup(metadata))
       issue(
         'omitted-inline-content',
         'Inline images or widgets from the original turn are not included. Review it if they matter.',
@@ -274,6 +283,8 @@ export function importConversation(raw, id, leafId) {
       previous.marks.push(...marks.map((item) => ({ ...item, at: item.at + offset })));
       previous.markdown = [previous.markdown, markdown].filter(Boolean).join('\n\n');
       previous.originalParts.push(...parts);
+      previous.uiSource.push(...uiSource);
+      previous.sourceMessageIds.push(identity(message.id) ? message.id : nodeId);
       previous.sourceLocators.push(`${base}.message`);
       previous.citations.push(...citations);
       if (contentFidelity === 'partial') previous.contentFidelity = 'partial';
@@ -285,6 +296,8 @@ export function importConversation(raw, id, leafId) {
       role,
       markdown,
       originalParts: parts,
+      uiSource,
+      sourceMessageIds: [identity(message.id) ? message.id : nodeId],
       sourceLocators: [`${base}.message`],
       contentFidelity,
       citations,

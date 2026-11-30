@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   citationMarks,
   citationSources,
+  hasImageGroup,
   messageCitations,
   numberCitations,
 } from '../src/export-citations.js';
@@ -49,6 +50,30 @@ test('marks: a sentinel the text does not contain, taken out as positions', () =
     { at: 8, slot: 1 },
   ]);
   assert.deepEqual(slots, [['https://a.example/'], null]);
+});
+
+test('a left-out image names its source; one with no source is not an unresolved citation', () => {
+  const image = {
+    content_references: [
+      {
+        type: 'image_group',
+        items: [{ url: 'https://c.example/case', title: 'Case', refs: ['turn1image0'] }],
+      },
+    ],
+  };
+  const issues = [];
+  const sources = citationSources(image, 'm');
+  const citations = messageCitations({}, 'm', [], sources, (code) => issues.push(code), [
+    'turn1image0',
+    'turn1image1',
+  ]);
+  assert.deepEqual(
+    citations.map(({ url, title }) => [url, title]),
+    [['https://c.example/case', 'Case']],
+  );
+  assert.deepEqual(issues, []);
+  assert.ok(hasImageGroup(image));
+  assert.ok(!hasImageGroup(metadata));
 });
 
 test('message citations: inline sources join the list; an unknown id is reported once', () => {

@@ -36,6 +36,10 @@ struct HandoffTrace {
 }
 
 enum Diagnostics {
+    /// The structure of the conversation the bar last read: per message only ChatGPT's fixed field names
+    /// and values, and whether it became a turn (`shape.js`). In memory; replaced by each read.
+    static var lastShape: [String] = []
+
     /// This session's hand-off events, with a short header, as plain text.
     static func sessionReport() throws -> String {
         let store = try OSLogStore(scope: .currentProcessIdentifier)
@@ -51,7 +55,9 @@ enum Diagnostics {
             "Events this session: \(lines.count). No message text, titles, file names or paths are recorded.",
             "",
         ]
-        return (header + lines).joined(separator: "\n") + "\n"
+        let shape = ["", "Structure of the conversation last read (fields and fixed names only):"]
+            + (lastShape.isEmpty ? ["none"] : lastShape)
+        return (header + lines + shape).joined(separator: "\n") + "\n"
     }
 
     /// Asks where to save the report and writes it there.

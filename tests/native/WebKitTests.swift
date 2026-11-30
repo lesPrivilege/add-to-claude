@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import WebKit
 
 // The real ChatController in a real WKWebView, with a synthetic page served from memory at a
@@ -223,6 +224,51 @@ import WebKit
         _ = evaluate(web, "fetch('/backend-api/conversation/one').then((r) => r.text()); true")
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         check(chat.prepared == nil, "a response for a conversation no longer shown is not prepared")
+
+        window.orderFront(nil)
+        _ = evaluate(web, """
+            document.querySelector('main').innerHTML =
+              '<div data-message-author-role="user" data-message-id="u2">Synthetic request</div>' +
+              '<div data-message-author-role="assistant" data-message-id="a2"><canvas width="128" height="64"></canvas></div>' +
+              '<button data-testid="stop-button">Stop</button>';
+            const brush = document.querySelector('canvas').getContext('2d');
+            brush.fillStyle = 'red'; brush.fillRect(0, 0, 128, 64); true
+            """)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        check(chat.prepared == nil, "the visible stream does not prepare a handoff before it ends")
+        var capture: ChatController.VisibleCapture?
+        chat.captureVisibleChat(page: "https://chatgpt.com/c/another") { capture = $0 }
+        pump(until: { capture != nil }, "an explicit capture completes during the reply")
+        if case .success(let export, _) = capture! {
+            check(export.markdown.contains("[Image 1](turn-2-image-1.png)") &&
+                  export.markdown.contains("message a2 · visual 1") &&
+                  export.markdown.contains("verification: unverified"),
+                  "the exported Markdown connects pixels to the captured turn")
+            let png = export.images.first.flatMap { NSBitmapImageRep(data: $0.png) }
+            let color = png.flatMap { $0.colorAt(x: $0.pixelsWide / 2, y: $0.pixelsHigh / 2) }?
+                .usingColorSpace(.deviceRGB)
+            check(png.map { $0.pixelsWide >= 127 && abs($0.pixelsWide - 2 * $0.pixelsHigh) <= 4 } == true &&
+                  color.map { $0.redComponent > 0.75 && $0.redComponent > $0.greenComponent * 2 } == true,
+                  "the PNG contains the rendered canvas pixels, cropped to its aspect ratio")
+            let folder = try! export.save(in: scripts, title: "Synthetic export")
+            check((try? String(contentsOf: folder.appendingPathComponent("conversation.md"), encoding: .utf8)) == export.markdown &&
+                  (try? Data(contentsOf: folder.appendingPathComponent("turn-2-image-1.png"))) == export.images.first?.png,
+                  "the export's relative link resolves to the written PNG")
+        } else { check(false, "visible canvas capture works in WKWebView: \(String(describing: capture))") }
+        check(chat.prepared == nil, "explicit export does not publish a streaming draft to Add")
+        _ = evaluate(web, "document.querySelector('[data-testid=stop-button]').remove(); true")
+        pump(until: { chat.prepared?.turns == 2 }, "the stopped page becomes available without reloading")
+
+        let fetcher = FileFetcher(web: web)
+        let fileBytes = Data("synthetic attachment".utf8)
+        let fileURL = URL(string: "data:application/octet-stream;base64,\(fileBytes.base64EncodedString())")!
+        let item = FileFetcher.Item(key: "fixture", link: FileLink(url: fileURL, name: "fixture.txt", seen: Date()))
+        var downloaded: FileFetcher.Outcome?
+        fetcher.fetch([item], into: scripts.appendingPathComponent("downloads")) { downloaded = $0["fixture"] }
+        pump(until: { downloaded != nil }, "WebKit finishes the synthetic attachment download")
+        check(downloaded?.path.flatMap { try? Data(contentsOf: $0) } == fileBytes &&
+              downloaded?.sha256 == SHA256.hash(data: fileBytes).map { String(format: "%02x", $0) }.joined(),
+              "attachment completion reports the bytes written and their SHA-256")
 
         linkedFiles()
         fileLinkChoice()

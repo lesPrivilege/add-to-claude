@@ -41,6 +41,8 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     /// The preparation the bar shows, kept while a reply streams in the same conversation.
     var prepared: Prepared? { source.prepared }
     private var fileLinks: [String: FileLink] = [:]
+    /// Files ChatGPT answered as not found or gone: a task's sandbox files expire with it, and asking again cannot bring them back.
+    private var goneFiles = Set<String>()
     private lazy var fetcher = FileFetcher(web: web)
     private let scripts: URL?
     private let start: (WKWebView) -> Void
@@ -111,8 +113,10 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     private func header() -> NSView {
         let reload = iconButton("refresh", "Reload page", #selector(ChatController.reload), self)
         let browser = iconButton("external", "Open in your browser", #selector(openInBrowser), self)
+        let screenshot = iconButton("preview", "Export Visible Chat…", #selector(exportVisibleChat), self)
+        screenshot.image = NSImage(systemSymbolName: "camera", accessibilityDescription: nil) ?? screenshot.image
         let settings = iconButton("settings", "Settings", #selector(showSettings), self)
-        let row = NSStackView(views: [back, reload, browser, NSView(), updateButton, pin, settings])
+        let row = NSStackView(views: [back, reload, browser, screenshot, NSView(), updateButton, pin, settings])
         row.spacing = 2
         row.setCustomSpacing(6, after: updateButton)
         row.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
@@ -122,12 +126,97 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     }
 
     @objc func goBack() { web.goBack() }
-    @objc func reload() { web.reload() }
+    @objc func reload() {
+        HandoffTrace.event("user-reload")
+        web.reload()
+    }
     @objc private func showSettings() { openSettings() }
     @objc private func togglePin() { Preferences.pinned.toggle() }
 
     @objc private func openInBrowser() {
         openExternally(web.url ?? URL(string: "https://chatgpt.com/")!)
+    }
+
+    @objc private func exportVisibleChat() {
+        guard !panelOpen else { return }
+        guard let page = pageKey(web.url), sourceConversationId(page) != nil else {
+            return bar.imageExportStatus("Waiting for readable chat content.", success: false)
+        }
+        panelOpen = true
+        captureVisibleChat(page: page) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let reason):
+                self.panelOpen = false
+                self.bar.imageExportStatus(reason, success: false)
+            case .success(let export, let title):
+                let panel = NSOpenPanel()
+                panel.level = aboveChatPanel
+                panel.canChooseFiles = false
+                panel.canChooseDirectories = true
+                panel.canCreateDirectories = true
+                panel.prompt = "Export"
+                panel.message = "Choose a folder for the captured Markdown and any visible images."
+                panel.begin { [weak self] response in
+                    guard let self else { return }
+                    self.panelOpen = false
+                    guard response == .OK, let parent = panel.url else { return }
+                    do {
+                        let folder = try export.save(in: parent, title: title)
+                        self.bar.imageExportStatus("Saved \(folder.lastPathComponent).", success: true)
+                    } catch {
+                        self.bar.imageExportStatus("Could not save the image export.", success: false)
+                    }
+                }
+            }
+        }
+    }
+
+    enum VisibleCapture {
+        case success(RenderedImageExport, title: String)
+        case failure(String)
+    }
+
+    /// The bridge reads the Markdown and image positions together. One WebKit snapshot provides
+    /// the pixels, with a second position check to detect scrolling, navigation or a layout shift.
+    func captureVisibleChat(page: String, done: @escaping (VisibleCapture) -> Void) {
+        let changed = "The page moved during capture. Try again with the images in view."
+        guard pageKey(web.url) == page else { return done(.failure(changed)) }
+        web.callAsyncJavaScript("return addToClaudeStartVisibleExport(page)", arguments: ["page": page],
+                                in: nil, in: .defaultClient) { [weak self] result in
+            guard let self, pageKey(self.web.url) == page else { return done(.failure(changed)) }
+            guard case .success(let value) = result,
+                  let body = value as? [String: Any], let frozen = parseReady(body, page: page),
+                  let token = body["token"] as? Int,
+                  let rawRegions = body["regions"],
+                  let regions = RenderedImageRegion.read(rawRegions, turns: frozen.turns) else {
+                return done(.failure("There are no readable turns on the visible page."))
+            }
+            let markdown = self.withFiles(frozen).0
+            let finish = { [weak self] (bitmap: CGImage?) in
+                guard let self, pageKey(self.web.url) == page else { return done(.failure(changed)) }
+                self.web.callAsyncJavaScript("return addToClaudeFinishVisibleExport(page, token)",
+                                             arguments: ["page": page, "token": token], in: nil,
+                                             in: .defaultClient) { [weak self] result in
+                    guard let self, pageKey(self.web.url) == page, case .success(let value) = result,
+                          RenderedImageRegion.read(value, turns: frozen.turns) == regions else {
+                        return done(.failure(changed))
+                    }
+                    guard let export = RenderedImageExport(markdown: markdown, screenshot: bitmap, regions: regions) else {
+                        return done(.failure("The visible images could not be cropped."))
+                    }
+                    done(.success(export, title: frozen.title))
+                }
+            }
+            guard !regions.isEmpty else { return finish(nil) }
+            let config = WKSnapshotConfiguration()
+            config.rect = self.web.bounds
+            config.snapshotWidth = NSNumber(value: min(1000, self.web.bounds.width))
+            config.afterScreenUpdates = false
+            self.web.takeSnapshot(with: config) { image, _ in
+                finish(image?.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            }
+        }
     }
 
     /// Clears only WebKit's caches (memory, disk, fetch), then reloads. Cookies and site storage stay,
@@ -146,6 +235,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         let store = WKWebsiteDataStore.default()
         store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) { [weak self] in
             self?.fileLinks.removeAll()
+            self?.goneFiles.removeAll()
             self?.saved.clear()
             self?.set(.waiting)
             self?.web.load(URLRequest(url: URL(string: "https://chatgpt.com/")!))
@@ -172,9 +262,17 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     // MARK: source
 
     private func set(_ state: SourceState) {
+        // Each change of what the bar shows, by case name only: a bar stuck waiting or unavailable before a
+        // manual reload then shows in the log, with how long it waited.
+        let name = state.name
+        if name != source.name || state.prepared?.page != source.prepared?.page {
+            HandoffTrace.event("source=\(name) after=\(Int(Date().timeIntervalSince(sourceSince)))s")
+            sourceSince = Date()
+        }
         source = state
         bar.show(state)
     }
+    private var sourceSince = Date()
 
     private func pageMoved(to url: URL?) { set(source.moved(to: pageKey(url))) }
 
@@ -201,17 +299,27 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             // A link the page itself requested for one of its files; only https on ChatGPT's own hosts.
             guard let id = body["id"] as? String, let text = body["url"] as? String, let url = URL(string: text),
                   url.scheme == "https", let host = url.host,
-                  chatHosts.contains(host) || host.hasSuffix(".oaiusercontent.com") else { return }
+                  chatHosts.contains(host) || host.hasSuffix(".oaiusercontent.com") else {
+                return HandoffTrace.event("file-link-refused")
+            }
             guard let page = pageKey(URL(string: body["page"] as? String ?? "")) else { return }
             let key = id + "|" + (body["messageId"] as? String ?? "")
             fileLinks[key] = FileLink(url: url, name: body["name"] as? String ?? "", seen: Date(), page: page)
+            goneFiles.remove(key)
             settle(key)
+        case "shape":
+            Diagnostics.lastShape = (body["lines"] as? [String] ?? []).prefix(2000).map { safeLabel($0, limit: 600) }
         case "file-missing":
-            settle((body["id"] as? String ?? "") + "|" + (body["messageId"] as? String ?? ""))
+            // The page's answer by fixed name or HTTP status only, so a changed file endpoint shows in the log.
+            let status = body["status"] as? String ?? ""
+            HandoffTrace.event("file-link-missing status=" + (status.range(of: "^[a-z0-9-]{1,20}$", options: .regularExpression) != nil ? status : "other"))
+            let key = (body["id"] as? String ?? "") + "|" + (body["messageId"] as? String ?? "")
+            if ["404", "410"].contains(status) { goneFiles.insert(key) }
+            settle(key)
         // A reply, or the page loading this conversation again, keeps what is on the bar until the next result.
         case "changed", "replying": set(source.updating(kind, on: page))
         case "invalid": set(.unavailable(safeLabel(body["message"] as? String ?? "", limit: 160)))
-        case "unavailable": set(source.failed("The conversation could not be read. Open it again once any reply has finished.", on: page,
+        case "unavailable": set(source.failed("Waiting for readable chat content.", on: page,
                                               refetch: body["refetch"] as? Bool == true))
         default: break
         }
@@ -315,8 +423,11 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
 
     private func download(_ wanted: [Attachment], of prepared: Prepared, done: @escaping () -> Void) {
         let items = wanted.compactMap { file in link(for: file).map { FileFetcher.Item(key: file.key, link: FileLink(url: $0.url, name: file.name, seen: $0.seen)) } }
+        let gone = wanted.filter { link(for: $0) == nil && goneFiles.contains($0.id + "|" + $0.messageId) }.count
         guard !items.isEmpty else {
-            bar.filesChanged("No download link for \(wanted.count == 1 ? wanted[0].name : "\(wanted.count) files"). Open it once in the chat, then try again.")
+            bar.filesChanged(gone == wanted.count
+                ? "ChatGPT no longer has \(wanted.count == 1 ? wanted[0].name : "these \(wanted.count) files"): a task's files expire after it ends."
+                : "No download link for \(wanted.count == 1 ? wanted[0].name : "\(wanted.count) files"). Open it once in the chat, then try again.")
             return done()
         }
         fetcher.fetch(items, into: FilesFolder.folder(for: prepared.title)) { [weak self] outcomes in
@@ -327,10 +438,13 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
                 }
             }
             let failed = outcomes.values.compactMap(\.problem)
+            // Fixed phrases from the fetcher, never a name or path.
+            for problem in Set(failed) { HandoffTrace.event("file-download-failed problem=\(problem.replacingOccurrences(of: " ", with: "-"))") }
+            if wanted.count > items.count { HandoffTrace.event("file-download-unlinked count=\(wanted.count - items.count)") }
             let unlinked = wanted.count - items.count
             self.bar.filesChanged((failed.isEmpty ? "\(outcomes.count) file\(outcomes.count == 1 ? "" : "s") saved."
                                    : "\(outcomes.count - failed.count) saved; \(failed.count) failed: \(failed[0]).")
-                                  + (unlinked > 0 ? " \(unlinked) had no download link." : ""))
+                                  + (unlinked > 0 ? (gone == unlinked ? " \(unlinked) no longer on ChatGPT." : " \(unlinked) had no download link.") : ""))
             done()
         }
     }
@@ -363,31 +477,33 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
 
     /// A new document replaces what was read. Only once it commits: a navigation that becomes a download,
     /// or fails before committing, leaves the page (and what it showed) as it was.
+    /// A page that did not load, by error domain and code only (a network timeout, an offline Mac).
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === web else { return }
+        let error = error as NSError
+        HandoffTrace.event("page-load-failed domain=\(error.domain) code=\(error.code)")
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === web else { return }
+        let error = error as NSError
+        HandoffTrace.event("page-failed domain=\(error.domain) code=\(error.code)")
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         if webView === web { set(.waiting) }
     }
 
-    private var lastCrash = Date.distantPast
-    private var reloadWhenShown = false
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         HandoffTrace.event("web-content-process-terminated")
         guard webView === web else { return }
-        // Reload once; a page that keeps crashing waits for the user instead of looping. macOS stops hidden
-        // pages under memory pressure: then the reload waits for the panel to open, not landing mid-typing later.
-        if Date().timeIntervalSince(lastCrash) > 60 {
-            set(.unavailable("The page stopped. It is reloading."))
-            if view.window?.isVisible == true { web.reload() } else { reloadWhenShown = true }
-        } else { set(.unavailable("The page stopped again. Quit and reopen Add to Claude.")) }
-        lastCrash = Date()
+        set(.unavailable("The page stopped. Use Reload to reopen it."))
     }
 
     /// The panel is about to show.
     func willShow() {
         bar.willShow()
-        if reloadWhenShown {
-            reloadWhenShown = false
-            web.reload()
-        }
+        web.evaluateJavaScript("addToClaudeReadVisible?.()", in: nil, in: .defaultClient) { _ in }
     }
 
     /// Only web links leave the app, and only to the default browser. Other schemes are dropped.

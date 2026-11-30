@@ -295,6 +295,39 @@ test('a failed stream releases its job so a later normal GET can recover the sou
   assert.equal(h.messages.at(-1).method, 'GET');
 });
 
+test('a valid SSE prefix is published once when the connection ends unexpectedly', async () => {
+  const h = harness();
+  let controller;
+  const body = new ReadableStream({
+    start(stream) {
+      controller = stream;
+    },
+  });
+  const sending = h.post({
+    action: 'next',
+    conversation_id: 'a',
+    parent_message_id: 'root',
+    messages: [originalMessage('u1', 'user', 'Question.')],
+  });
+  const broken = assert.rejects(sending);
+  h.reply(0, body, 'text/event-stream');
+  const frame = {
+    conversation_id: 'a',
+    message: originalMessage('a1', 'assistant', 'Received before disconnect.'),
+  };
+  controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(frame) + '\n\n'));
+  await tick();
+  assert.equal(responses(h).length, 0, 'no intermediate publication');
+  controller.error(new Error('synthetic connection failed'));
+  await broken;
+  await tick();
+  const [packet] = responses(h);
+  const model = importBrowserResponse(packet.body, packet);
+  assert.equal(responses(h).length, 1);
+  assert.equal(model.turns.at(-1).markdown, 'Received before disconnect.');
+  assert.equal(model.verification.status, 'partial');
+});
+
 test('a failed old stream cannot invalidate the new conversation snapshot', async () => {
   const h = harness();
   let oldStream;
@@ -612,7 +645,7 @@ test('sending a message tells the app a reply is in progress, before any answer 
   void h.post({ action: 'next', messages: [] });
   assert.deepEqual(
     h.messages.map((message) => message.kind),
-    ['changed', 'replying'],
+    ['replying'],
   );
 });
 
@@ -729,8 +762,10 @@ test('the socket times out only after two minutes with nothing for its turn', as
   clock.advance(30000);
   await tick();
   const packet = responses(h).at(-1);
-  assert.equal(packet.method, 'POST', 'silent for 120 s: the POST part, as partial');
-  assert.equal(importBrowserResponse(packet.body, packet).verification.status, 'partial');
+  assert.equal(packet.method, 'POST', 'silent for 120 s: the last observed socket prefix');
+  const model = importBrowserResponse(packet.body, packet);
+  assert.equal(model.verification.status, 'partial');
+  assert.equal(model.turns.at(-1).markdown, 'Part 2.');
   socket.emit('message', JSON.stringify([socketAnswer('Too late.'), socketFrame('data: [DONE]')]));
   await tick();
   assert.equal(responses(h).length, 2, 'a late answer after the timeout is not published');

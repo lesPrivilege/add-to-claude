@@ -1,5 +1,44 @@
 # Support matrix
 
+## ChatGPT capture follow-up (2026-11-30)
+
+The performance comparison uses the working tree at the start of this follow-up as the baseline. It ran on the local Mac with synthetic content only.
+
+| Measurement                                                     |   Before |    After |
+| --------------------------------------------------------------- | -------: | -------: |
+| Headless Chromium, synthetic SSE EOF to bridge `ready`          | 214.3 ms | 178.1 ms |
+| Node, terminal merge, JSON serialization, import and projection | 151.3 ms | 131.1 ms |
+| Node, terminal merge of 300 reply messages                      |  36.9 ms |   6.6 ms |
+
+The conversation contained 2,400 prior turns, about 3.9 MB of response JSON and 30 attachment references. Chromium timed the injected scripts and stopped at the bridge's message handler, with a synthetic stream and no mounted message rows. The Node timings cover the named operations. Medians use 12 timed Chromium runs and 20 timed Node runs per version after warm-up. The compared outputs matched by digest.
+
+The final runs passed `npm test` (147), `npm run test:browser` (22 in headless Chromium) and `npm run test:native` (128 delivery, 56 WKWebView, 77 bar and 65 Accessibility checks). The local preview passed strict signature verification with the `add-to-claude Local` identity and CDHash `35d0a23b4a40bce499498512cd8f5c76dfea7312`.
+
+Independent review reproduced and rechecked the stale-branch and matched-widget cases, including a site refetch, and the stop control hidden by a composer wrapper class. Comparison with the baseline covered the bridge fixture and 80 synthetic projection variants with Unicode previews and attachment line references. AppKit renders at 360 and 480 pt in light and dark showed readable Partial and Unverified labels and unobstructed Preview, Copy and Save controls. VoiceOver and tooltip interaction remain unverified.
+
+### Signed-in preview run
+
+The owner's visual check on the signed preview completed one real reply naturally. The bar first showed the previous capture while the reply ran. It then displayed **Conversation unavailable** while ChatGPT still showed **Stop**. About 49 seconds later the bar returned through **Waiting** to a usable capture of four turns and two file references. The logged Waiting-to-Ready transition was about 0.72 seconds. The exact end of generation was not timestamped, so that interval cannot establish end-to-ready latency.
+
+At approximately 100 ms sampling intervals, the app peaked at 49.6 MiB and its WebKit Web Content process at 1,778.3 MiB of physical footprint, from the start of the reply status through recovery. Across the broader window that included opening the conversation, the app's peak was 122.0 MiB. These figures exclude WebKit's GPU and networking processes.
+
+The owner accepted the visual result for the prerelease and ended the run. Separate live checks for manual Stop, reload, reopening, full content comparison and Space download remain open.
+
+## ChatGPT capture preview (2026-11-27)
+
+This working-tree preview was built and signature-checked on the local Mac. Its automated fixtures contain synthetic conversation content.
+
+| Area                                   | Evidence                                                                                                                                                                                                                                                                                                                                   |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Unit checks                            | `npm test`, 147 passed. Includes original UI source, citation coverage and interrupted SSE and socket prefixes.                                                                                                                                                                                                                            |
+| Browser                                | `npm run test:browser`, 20 passed with the locally available headless Chromium. A continuously updated reply published zero intermediate hand-offs and exactly one after stopping. Navigation, cached document restoration, visible sources, image mapping and no added traffic were exercised.                                            |
+| Native                                 | `npm run test:native`, 128 delivery, 56 WebKit, 77 bar and 65 Accessibility checks passed on the final run. WebKit wrote and hashed a synthetic attachment, and exported rendered canvas pixels linked to their turn. An earlier Accessibility run failed the chosen-window focus case. It passed on an isolated retry and the final run.  |
+| Independent review                     | Reviewed security and behavior. Reproduced stale-route and CSS-hidden content cases and verified fixes. In a real WKWebView fixture, two distinct canvas crops matched their Markdown links. Reviewed the camera and verification label in light and dark at 360 and 480 pt.                                                               |
+| Local app                              | Built and verified with the `add-to-claude Local` signature.                                                                                                                                                                                                                                                                               |
+| Signed-in ChatGPT, Space and profiling | **Blocked**. The signed preview opened its composer. Native UI inspection then repeatedly timed out before a long conversation could be selected and a reply started. Per-turn Copy, Sources, smart UI, image mapping and loaded reply performance remain unverified. See the [release checklist](release-checklist.md#on-the-owners-mac). |
+
+The live attempt used the locally signed preview with CDHash `9f7657d457e636ee718c5926f6ed01908cd85af2`. A 29.94-second idle baseline sampled WebKit WebContent at about 250 ms intervals. Mean CPU was 0.10% of one logical core, the highest interval was 1.24%, and sampled physical footprint peaked at 525.0 MiB. The app logged no reply or ready transition during the attempt. This baseline does not measure a live reply or establish a reason to change architecture.
+
 Evidence for Add to Claude 0.8.0 (build 16, tag `v0.8.0`, released 2026-10-18 as a pre-release; its update feed `appcast.xml` is on `main`) is in its [release notes](release/0.8.0.md#review-and-checks) and the table below. The browser suite was not run for it.
 
 Evidence for Add to Claude 0.7.0 (build 15, tag `v0.7.0`) is in its [release notes](release/0.7.0.md#review-and-checks): `npm test` 131/131, delivery log 128, WebKit 45, bar logic 63, Accessibility 54 (owner's terminal), browser 14/14 on `9d1cfab` (observer unchanged since `v0.6.1`), and the owner's terminal runs below. Evidence for 0.6.1 follows; everything after it is unchanged unless those pages say otherwise.

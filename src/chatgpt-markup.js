@@ -108,12 +108,15 @@ function unreadableMarkers(text) {
 
 /**
  * Returns the readable Markdown, the citations it found (each with its exact source text and
- * reference ids, for resolving against the message metadata), how many inline images or
- * widgets it had to leave out, and how many markers it could not read. `mark(cite)` gives the text that stands in a citation's place.
+ * reference ids, for resolving against the message metadata), the reference ids of the images it
+ * left out (their sources still count), how many inline images or widgets it had to leave out, and
+ * how many markers it could not read. `mark(cite)` gives the text that stands in a citation's place.
  */
 export function readableMarkdown(text, mark = () => '') {
   const cites = [];
+  const images = [];
   let omitted = 0;
+  let hasUISource = false;
   const marker = (match, space, kind, rest) => {
     const fields = rest.split('\ue202').slice(1);
     if (kind === 'cite' || kind === 'url') {
@@ -144,6 +147,7 @@ export function readableMarkdown(text, mark = () => '') {
   let separated = false;
   const tag = (match, space, closing, name, attributeText, selfClosing) => {
     const values = attributes(attributeText);
+    if (!['Entity', 'Cite', 'Link', 'MemoryCite'].includes(name)) hasUISource = true;
     if (containers.has(name)) {
       if (closing) {
         closed += 1;
@@ -161,6 +165,7 @@ export function readableMarkdown(text, mark = () => '') {
     if (name === 'MemoryCite') return '';
     if (name === 'AsyncImage') {
       omitted += 1;
+      if (typeof values.ref === 'string' && refIdPattern.test(values.ref)) images.push(values.ref);
       return space;
     }
     if (name === 'Entity') return typeof values.value === 'string' ? space + values.value : match;
@@ -233,6 +238,7 @@ export function readableMarkdown(text, mark = () => '') {
       continue;
     }
     // A scripted widget's template lines: directives, script blocks and lone bound values.
+    if (/^[ \t]*\{[@#:/]/u.test(line)) hasUISource = true;
     if (/^[ \t]*\{[@#:/][^]*\}[ \t]*$|^[ \t]*(?:\{[^{}]*\}[ \t]*)+$/u.test(line)) {
       if (/^[ \t]*\{@/u.test(line)) omitted += 1;
       changed = true;
@@ -263,8 +269,23 @@ export function readableMarkdown(text, mark = () => '') {
     }
   }
   if (region >= 0) (writing ? dedent : flatten)(output, region);
-  if (!changed) return { markdown: text, cites, omitted, unreadable: unreadableMarkers(text) };
+  if (!changed)
+    return {
+      markdown: text,
+      cites,
+      images,
+      omitted,
+      unreadable: unreadableMarkers(text),
+      ...(hasUISource ? { hasUISource } : {}),
+    };
   while (output.at(-1) === '') output.pop();
   const markdown = output.join('\n') + (text.endsWith('\n') ? '\n' : '');
-  return { markdown, cites, omitted, unreadable: unreadableMarkers(markdown) };
+  return {
+    markdown,
+    cites,
+    images,
+    omitted,
+    unreadable: unreadableMarkers(markdown),
+    ...(hasUISource ? { hasUISource } : {}),
+  };
 }
