@@ -8,6 +8,7 @@ import {
 import { validateConversation } from '../src/model.js';
 import { projectMarkdown } from '../src/projection.js';
 import { handoff } from '../src/compile.js';
+import { reconcileChatGPTCapture } from '../src/chatgpt-capture.js';
 
 const pageUrl = 'https://chatgpt.com/c/synthetic-original';
 const evidence = {
@@ -605,4 +606,64 @@ test('an image left out of the text still hands over its source, and is never re
     unmarked.verification.issues.map((issue) => issue.code),
     ['omitted-inline-content'],
   );
+});
+
+function addVisible(value, id, rendered) {
+  const original = read(value);
+  return reconcileChatGPTCapture(original, {
+    source: { id: original.source.id, pageUrl },
+    title: value.title,
+    turns: [
+      {
+        id,
+        sourceMessageId: id,
+        role: 'assistant',
+        markdown: rendered,
+        text: rendered,
+        sourceLocators: ['page.turns[1]'],
+        links: [],
+      },
+    ],
+  });
+}
+
+test('same-message rendered supplements omit exact repeated blocks and keep new fenced content', () => {
+  const value = fixture();
+  const repeated = 'The current draft is ready.';
+  const code = ['~~~text', 'Status: ready', '', repeated, '~~~'].join('\n');
+  const newContent = 'Widget status: approved.';
+  value.mapping.a.message.content.parts = [repeated];
+  const rendered = [repeated, code, newContent].join('\n\n');
+  const merged = addVisible(value, 'a', rendered);
+  const assistant = merged.turns.find((turn) => turn.role === 'assistant');
+  assert.equal(assistant.markdown, repeated);
+  assert.equal(assistant.renderedMarkdown, [code, newContent].join('\n\n'));
+  assert.ok(assistant.sourceLocators.includes('page.turns[1]'));
+  assert.equal(merged.verification.status, 'partial');
+});
+
+test('a rendered row is kept whole when it includes a nested fence', () => {
+  const value = fixture();
+  const repeated = '    repeated line';
+  value.mapping.a.message.content.parts = [repeated];
+  const rendered = ['- ~~~text', '    before', '', repeated, '', '    after', '    ~~~'].join('\n');
+  assert.equal(addVisible(value, 'a', rendered).turns.at(-1).renderedMarkdown, rendered);
+});
+
+test("a folded turn cannot use one message's source block to deduplicate another message", () => {
+  const value = fixture();
+  value.mapping.a.message.content.parts = ['Repeated in a different message.'];
+  value.current_node = 'b';
+  value.mapping.b = {
+    id: 'b',
+    parent: 'a',
+    message: {
+      ...value.mapping.a.message,
+      content: { content_type: 'text', parts: ['Source message b.'] },
+    },
+  };
+  const rendered = 'Repeated in a different message.\n\nA widget value from b.';
+  const assistant = addVisible(value, 'b', rendered).turns.at(-1);
+  assert.deepEqual(assistant.sourceMessageIds, ['a', 'b']);
+  assert.equal(assistant.renderedMarkdown, rendered);
 });

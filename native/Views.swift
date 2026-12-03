@@ -154,8 +154,10 @@ final class ClosureButton: NSButton {
 /// message box cannot read a path in the text, so the user drags the file in, as from Finder.
 final class FileDrag: NSStackView, NSDraggingSource {
     private let url: URL
-    init(_ url: URL) {
+    private let verify: () -> Bool
+    init(_ url: URL, verify: @escaping () -> Bool = { true }) {
         self.url = url
+        self.verify = verify
         super.init(frame: .zero)
         let icon = NSImageView(image: NSWorkspace.shared.icon(forFile: url.path))
         icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
@@ -176,7 +178,7 @@ final class FileDrag: NSStackView, NSDraggingSource {
     override func mouseDown(with event: NSEvent) {}
     override func mouseDragged(with event: NSEvent) {
         // A copy deleted since it was saved has nothing to drag.
-        guard FileDrag.dragging == nil, FileManager.default.fileExists(atPath: url.path) else { return }
+        guard FileDrag.dragging == nil, FileManager.default.fileExists(atPath: url.path), verify() else { return }
         let item = NSDraggingItem(pasteboardWriter: url as NSURL)
         item.setDraggingFrame(bounds, contents: NSWorkspace.shared.icon(forFile: url.path))
         FileDrag.dragging = self // The popover may close mid-drag; the source lives until the drop.

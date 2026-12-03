@@ -28,7 +28,9 @@ Today the source is ChatGPT. The destination can be any app with a text box, or 
 - **The panel.** Click the menu-bar icon and ChatGPT opens under it, with its own login that survives restarts. Hiding the panel keeps the page, so a reply keeps streaming. Unless you pin it, the panel hides when you click into another app; a file dragged from Finder onto the chat keeps it open.
 - **The bar.** Under the chat, a thin bar shows the open conversation (turns, files and verification), Preview, Copy and Save, the files list, a picker of open windows, and **Add to {app}**.
 - **Capture.** While a reply runs, the bar keeps the previous capture for that conversation. When ChatGPT's reply control disappears and the page settles, the visible reply can appear as Unverified while the app waits for the final network response. An already rendered page can also supply a capture without reloading. If a connection fails, a valid network prefix can appear as Partial. Known smart UI source is kept as fenced text, with source links under References.
+- **Retry Capture.** If the bar shows **Conversation unavailable**, use **Retry Capture** to read the current page again without reloading. It can recover text that has already rendered. If the reply is still running, try again once it finishes.
 - **Export Visible Chat.** The camera button saves Markdown and the visible portions of images, canvas content and supported visuals that map to a captured turn. A reply can still be running. The Markdown links to the PNGs by turn.
+- **Downloaded files.** Use ChatGPT or Space's Download or Export, then open **Downloaded files…** in the panel header. In a chat, choose **Include in hand-off** next to the exact file. Use **Choose Local File…** for a file saved in another browser. Files up to 25 MiB can be selected for the current session.
 - **Add.**
   - Files first: the conversation's files are downloaded into a folder for that conversation.
   - Then the text: every turn, with its role, original Markdown, references and each file's local path and SHA-256, goes into the end of the chosen message box.
@@ -155,7 +157,9 @@ Add to Claude 把这个按钮找了回来，并让它能去更多地方。聊天
 - **面板。** 点击菜单栏图标，ChatGPT 在图标下方展开；登录状态独立于浏览器，重启后仍在。收起面板不会丢掉页面，正在生成的回复会继续。除非固定，点进其他应用时面板会自动收起；从访达把文件拖到聊天里时面板保持打开。
 - **底栏。** 聊天下方的细栏显示当前对话（轮数、文件和验证状态），提供 Preview、Copy、Save、文件列表、已打开窗口的选择器，以及 **Add to {应用}**。
 - **捕获。** 回复生成期间，底栏保留同一会话的上次捕获。ChatGPT 的停止按钮消失且页面稳定后，即使最终网络回复还没到，底栏也可先提供标为 Unverified 的可见内容。重新打开已经渲染的页面时也可以直接捕获。连接中断后，有效的网络前缀可标为 Partial。已识别的智能 UI 源码保留在代码块里，来源链接列在 References。
+- **重试捕获。** 底栏显示 **Conversation unavailable** 时，点 **Retry Capture** 就能在原页面重新读取已渲染的对话，无需刷新。如果回复仍在生成，等它结束后再试。
 - **导出可见对话。** 相机按钮保存 Markdown，以及能映射到轮次的可见图片、画布和受支持的图形裁片。生成途中也可以导出。Markdown 按轮次链接到对应的 PNG。
+- **已下载文件。** 在 ChatGPT 或 Space 点击下载或导出，再打开顶栏的 **Downloaded files…**。回到对话后，勾选确切文件的 **Include in hand-off**。若文件已由其他浏览器保存，点击 **Choose Local File…**。单个不超过 25 MiB 的文件可在当前会话期间选入交接。
 - **Add。**
   - 先处理文件：对话中的文件下载到这段对话专属的文件夹。
   - 再写入文字：每一轮连同角色、原始 Markdown、引用，以及每个文件的本地路径和 SHA-256，追加到所选输入框的末尾。

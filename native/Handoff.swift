@@ -3,10 +3,13 @@ import ApplicationServices
 
 /// The strip under the chat: what will be handed off, to which window, and Add.
 final class HandoffBar: NSViewController {
+    var retryCapture: (String) -> Void = { _ in }
     /// Whether this exact preparation is still what the page shows. Checked again just before writing.
     var isCurrent: (Prepared) -> Bool = { _ in false }
-    /// The Markdown with each saved file's line pointing at its local copy, and a note on how many.
-    var withFiles: (Prepared) -> (String, String) = { ($0.markdown, "") }
+    /// The Markdown with each saved file's line pointing at its local copy (relative when co-located with
+    /// a hand-off file folder), and a note on how many.
+    var withFiles: (Prepared, URL?) -> (String, String) = { prepared, _ in (prepared.markdown, "") }
+    var selectedDownloads: (Prepared) -> [DownloadedArtifact] = { _ in [] }
     /// The files list: what the conversation refers to and what can be downloaded now.
     var fileRows: () -> [FileRow] = { [] }
     var downloadFiles: ([String], @escaping () -> Void) -> Void = { _, done in done() }
@@ -42,6 +45,8 @@ final class HandoffBar: NSViewController {
     private var readSequence = 0
     private var terminal: WindowChoice?
     private var hasDestination: Bool { composer != nil || terminal != nil }
+    private var deliveryMode: DeliveryMode { DeliveryMode.current }
+    private var usesFilePath: Bool { terminal != nil || deliveryMode == .filePath }
     private var discovering = false
     private var busy = false
     private var operation = UUID()
@@ -50,6 +55,7 @@ final class HandoffBar: NSViewController {
     private let sourceTitle = label(size: 12, weight: .semibold)
     private let sourceDetail = label(size: 11, color: .secondaryLabelColor)
     private let tag = Tag()
+    private lazy var retry = NSButton(title: "Retry Capture", target: self, action: #selector(retrySource))
     private lazy var preview = iconButton("preview", "Preview the whole conversation as read", #selector(showPreview), self)
     private lazy var save = iconButton("save", "Save Markdown…", #selector(saveMarkdown), self)
     private lazy var copy = iconButton("copy", "Copy conversation", #selector(copyMarkdown), self)
@@ -88,7 +94,11 @@ final class HandoffBar: NSViewController {
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 2
-        let sourceRow = NSStackView(views: [chatIcon, text, NSView(), filesButton, preview, copy, save])
+        retry.bezelStyle = .rounded
+        retry.controlSize = .small
+        retry.toolTip = "Read the conversation on this page again"
+        retry.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let sourceRow = NSStackView(views: [chatIcon, text, NSView(), retry, filesButton, preview, copy, save])
         sourceRow.spacing = 2
         sourceRow.setCustomSpacing(8, after: chatIcon)
 
@@ -194,6 +204,10 @@ final class HandoffBar: NSViewController {
 
     private var prepared: Prepared? { source.prepared }
 
+    @objc private func retrySource() {
+        if let page = source.retryPage { retryCapture(page) }
+    }
+
     private func render() {
         guard isViewLoaded else { return }
         renderingAnalysis = .some(analysis)
@@ -205,16 +219,17 @@ final class HandoffBar: NSViewController {
         case .replying:
             sourceTitle.stringValue = "Reply in progress"
             sourceDetail.stringValue = "Waiting for the final reply."
-        case .unavailable(let reason):
+        case .unavailable(let reason, _):
             sourceTitle.stringValue = "Conversation unavailable"
             sourceDetail.stringValue = reason
         case .ready(let prepared, let replying):
             sourceTitle.stringValue = prepared.title
-            // A terminal gets a file, so only a composer is held to the 2 MB a message box takes.
-            let tooLong = terminal == nil && prepared.markdown.utf8.count > maximumTextBytes
-            sourceDetail.stringValue = "\(prepared.turns) turns · \(prepared.files) file\(prepared.files == 1 ? "" : "s")"
+            // Only inline paste is held to the 2 MB a message box takes; file-path delivery writes up to 16 MB.
+            let tooLong = !usesFilePath && prepared.markdown.utf8.count > maximumTextBytes
+            let files = prepared.files + selectedDownloads(prepared).count
+            sourceDetail.stringValue = "\(prepared.turns) turns · \(files) file\(files == 1 ? "" : "s")"
                 + (replying ? " · reply in progress" : "")
-                + (tooLong ? " · too long for one Add: choose turns or save" : "")
+                + (tooLong ? " · too long for inline paste: use file path, choose turns, or save" : "")
         }
         sourceTitle.toolTip = prepared?.page
         sourceDetail.toolTip = sourceDetail.stringValue
@@ -229,6 +244,7 @@ final class HandoffBar: NSViewController {
             else { tag.show("Partial", glyph: "unverified", dashed: true, help: prepared.issues.joined(separator: "\n")) }
         }
         tag.isHidden = prepared == nil
+        retry.isHidden = source.retryPage == nil
         preview.isHidden = prepared == nil
         save.isHidden = prepared == nil
         copy.isHidden = prepared == nil
@@ -247,10 +263,13 @@ final class HandoffBar: NSViewController {
         let scope = currentScope
         renderScope(scope, trusted: trusted)
         let what = scope.map { $0.everything ? "this conversation" : $0.detail.lowercased() } ?? "this conversation"
-        add.toolTip = composer.map { "Adds \(what) to \($0.displayLabel(limit: 60)) without sending it" }
-            ?? terminal.map { "Saves \(what) as a hand-off file, copies a one-line mention of it, and brings \($0.displayLabel(limit: 60)) forward for you to paste" }
-        // A terminal gets a file, so only a composer is held to the 2 MB a message box takes.
-        let limit = terminal != nil ? maximumMarkdownBytes : maximumTextBytes
+        add.toolTip = composer.map {
+            deliveryMode == .filePath
+                ? "Saves \(what) to a local file and adds its @\"…\" path to \($0.displayLabel(limit: 60)) without sending it"
+                : "Pastes \(what) into \($0.displayLabel(limit: 60)) without sending it"
+        } ?? terminal.map { "Saves \(what) as a hand-off file, copies a one-line mention of it, and brings \($0.displayLabel(limit: 60)) forward for you to paste" }
+        // Only inline paste is held to the 2 MB a message box takes; file-path delivery writes up to 16 MB.
+        let limit = usesFilePath ? maximumMarkdownBytes : maximumTextBytes
         let addable = scope.map { scope in
             scope.everything ? prepared.map { $0.markdown.utf8.count <= limit } == true
                 : !scope.turns.isEmpty || (scope.mode == "new" && !(analysis?.lastBatch.isEmpty ?? true))
@@ -299,17 +318,19 @@ final class HandoffBar: NSViewController {
             let already = scope.turns.filter { analysis.added.contains($0.id) }.count
             if already > 0 { detail += " · \(already) already added" }
         }
+        let inlinePaste = composer != nil && deliveryMode == .pasteText
+        if inlinePaste { detail = detail.isEmpty ? "Paste full text" : "\(detail) · paste full text" }
         scopeDetail.stringValue = detail
         scopeDetail.toolTip = detail
         let quiet = !trusted || scope == nil || !hasDestination
-            || (scope?.mode == "all" && scope?.automatic == true && !canBind && !bound)
+            || (scope?.mode == "all" && scope?.automatic == true && !canBind && !bound && !inlinePaste)
         scopeDetail.isHidden = quiet
         if quiet { bindButton.isHidden = true }
         fitNotes()
 
         guard let scope, let analysis, let prepared else { return }
         let signature = [scope.label, "\(scopeChoice)", "\(analysis.newApplicable)", "\(analysis.newTurns.count)", "\(String(describing: target?.confidence))",
-                         "\(analysis.changedTurns.count)", "\(prepared.turnList.count)"].joined(separator: "|")
+                         "\(analysis.changedTurns.count)", "\(prepared.turnList.count)", "\(terminal != nil)", deliveryMode.rawValue].joined(separator: "|")
         guard signature != scopeSignature else { return }
         scopeSignature = signature
         let menu = NSMenu()
@@ -359,8 +380,26 @@ final class HandoffBar: NSViewController {
         choose.target = self
         choose.state = chosen ? .on : .off
         menu.addItem(choose)
+        if terminal == nil {
+            menu.addItem(.separator())
+            for mode in DeliveryMode.allCases {
+                let entry = NSMenuItem(title: mode == .filePath ? "Insert as file path (@\"…\")" : "Paste full text",
+                                       action: #selector(pickDeliveryMode(_:)), keyEquivalent: "")
+                entry.target = self
+                entry.representedObject = mode.rawValue
+                entry.state = deliveryMode == mode ? .on : .off
+                menu.addItem(entry)
+            }
+        }
         scopeButton.menu = menu
         scopeButton.setTitle(scope.label)
+    }
+
+    @objc private func pickDeliveryMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = DeliveryMode(rawValue: raw) else { return }
+        UserDefaults.standard.set(mode.rawValue, forKey: Preferences.deliveryMode)
+        if statusIsResult { say("") }
+        render()
     }
 
     @objc private func pickScope(_ sender: NSMenuItem) {
@@ -702,7 +741,7 @@ final class HandoffBar: NSViewController {
         text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         text.textContainerInset = NSSize(width: 6, height: 8)
         text.autoresizingMask = [.width]
-        text.string = prepared.markdown
+        text.string = includingArtifacts(selectedDownloads(prepared), in: prepared.markdown)
         scroll.documentView = text
         let content = NSViewController()
         content.view = scroll
@@ -736,7 +775,7 @@ final class HandoffBar: NSViewController {
             box.isEnabled = row.saved == nil
             box.state = box.isEnabled ? .on : .off
             box.lineBreakMode = .byTruncatingMiddle
-            let state: NSView = row.saved.map(FileDrag.init) ?? label("Not downloaded", size: 11, color: .secondaryLabelColor)
+            let state: NSView = row.saved.map { FileDrag($0) } ?? label("Not downloaded", size: 11, color: .secondaryLabelColor)
             let line = NSStackView(views: [box, NSView(), state])
             line.widthAnchor.constraint(equalToConstant: 380).isActive = true
             list.addArrangedSubview(line)
@@ -794,12 +833,13 @@ final class HandoffBar: NSViewController {
     @objc private func copyMarkdown() {
         guard let prepared else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(prepared.markdown, forType: .string)
+        NSPasteboard.general.setString(includingArtifacts(selectedDownloads(prepared), in: prepared.markdown), forType: .string)
         say("Copied. Click the target's message box and press ⌘V.", glyph: "done", result: true)
     }
 
     @objc private func saveMarkdown() {
         guard let prepared else { return }
+        let downloads = selectedDownloads(prepared)
         let panel = NSSavePanel()
         panel.level = aboveChatPanel
         panel.nameFieldStringValue = safeLabel(prepared.title, limit: 60).replacingOccurrences(of: "/", with: "-") + ".md"
@@ -809,7 +849,7 @@ final class HandoffBar: NSViewController {
             self?.panelOpen = false
             guard response == .OK, let url = panel.url else { return }
             do {
-                try Data(prepared.markdown.utf8).write(to: url, options: .atomic)
+                try Data(includingArtifacts(downloads, in: prepared.markdown).utf8).write(to: url, options: .atomic)
                 self?.say("Saved \(url.lastPathComponent).", glyph: "done", result: true)
             } catch { self?.say("Could not save there. Choose another folder.", glyph: "error") }
         }
@@ -840,6 +880,7 @@ final class HandoffBar: NSViewController {
     /// step: prepared → insertion_attempted → composer_inserted, failed or unknown.
     private func run(_ scope: ResolvedScope) {
         guard !busy, hasDestination, let frozen = prepared, !scope.turns.isEmpty else { return }
+        let downloads = selectedDownloads(frozen)
         // The window's message box is found now, as it is (web editors rebuild theirs), and kept for this Add.
         // Its title is taken now too: a window renamed during the Add is not written to.
         var selected: Composer?
@@ -861,6 +902,7 @@ final class HandoffBar: NSViewController {
             selected = Composer(choice: window, editor: field)
         }
         let tab = terminal
+        let useFile = tab != nil || deliveryMode == .filePath
         // The target is read again right before writing: a window that now shows another conversation is
         // not the one the scope was worked out for.
         let identity = identifyDestination()
@@ -906,28 +948,38 @@ final class HandoffBar: NSViewController {
         }
         let append = { [weak self] (text: Prepared) in
             guard let self, valid() else { return fail("The conversation changed. Nothing was added.") }
-            let (markdown, filesNote) = self.withFiles(text)
-            guard tab != nil || markdown.utf8.count <= maximumTextBytes else {
-                return fail("\(what.prefix(1).uppercased() + what.dropFirst()) come to \(ByteCountFormatter.string(fromByteCount: Int64(markdown.utf8.count), countStyle: .file)), over the 2 MB a message box takes. Choose fewer turns, or Save.")
+            let targetFolder = useFile ? FilesFolder.folder(for: frozen.title) : nil
+            let (body, filesNote) = self.withFiles(text, targetFolder)
+            let markdown = includingArtifacts(downloads, in: body)
+            guard markdown.utf8.count <= maximumMarkdownBytes else {
+                return fail("This hand-off exceeds 16 MiB. Choose fewer turns.")
             }
-            // A terminal gets the text as a file and a one-line mention of it, for the user to paste.
+            guard useFile || markdown.utf8.count <= maximumTextBytes else {
+                return fail("\(what.prefix(1).uppercased() + what.dropFirst()) come to \(ByteCountFormatter.string(fromByteCount: Int64(markdown.utf8.count), countStyle: .file)), over the 2 MB a message box takes. Switch to File path, choose fewer turns, or Save.")
+            }
+            // Default for local agents (and always for terminals): write the hand-off to a local file
+            // and deliver a one-line `@"<path>"` mention.
             var fileName = ""
-            if tab != nil {
-                let name = HandoffFiles.name(conversation: frozen.sourceId, window: identity.conversation, unsaved: frozen.revision.uuidString)
-                switch HandoffFiles.shared.write(markdown, title: frozen.title, name: name) {
+            var filePath = ""
+            if useFile {
+                let scopeTag = HandoffFiles.scopeTag(turns: scope.turns, everything: scope.everything)
+                let name = HandoffFiles.name(conversation: frozen.sourceId, window: identity.conversation, unsaved: frozen.revision.uuidString, scope: scopeTag)
+                switch HandoffFiles.shared.write(markdown, title: frozen.title, name: name, replace: false) {
                 case .failure(let problem): return fail(problem.message)
                 case .success(let path):
                     // The path was checked before writing; a mention of it always exists.
                     mention = handoffMention(path.path) ?? ""
                     fileName = path.lastPathComponent
+                    filePath = path.path
                 }
             }
-            trace.record(.insertAttempted, files: text.attachments.count, bytes: markdown.utf8.count, checks: text.checks)
+            trace.record(.insertAttempted, files: text.attachments.count + downloads.count, bytes: markdown.utf8.count, checks: text.checks)
             if let receipt { self.log.move(receipt, to: .insertionAttempted) }
             self.say("Adding \(what) to \(app)…", glyph: "waiting")
+            let payload = useFile ? mention : markdown
             let deliver = { (done: @escaping (String, AddOutcome) -> Void) in
                 if let selected {
-                    appendToComposer(selected, text: markdown, operationValid: valid, revalidateSource: { reply in reply(valid()) }, completion: done)
+                    appendToComposer(selected, text: payload, operationValid: valid, revalidateSource: { reply in reply(valid()) }, completion: done)
                 } else if let tab {
                     handToTerminal(tab, line: mention, operationValid: valid, completion: done)
                 }
@@ -940,7 +992,12 @@ final class HandoffBar: NSViewController {
                     trace.record(.inserted)
                     if let receipt { self.log.move(receipt, to: .composerInserted) }
                     self.scopeChoice = .auto
-                    self.finish("Added \(what) to the draft in \(app). Nothing was sent.\(files)", glyph: "done")
+                    if useFile {
+                        self.finish("Added \(what) as \(fileName) to \(app). Nothing was sent.\(files)", glyph: "done")
+                        self.statusText.toolTip = "Saved \(what) to \(filePath) and inserted \(mention).\(files)"
+                    } else {
+                        self.finish("Added \(what) to the draft in \(app). Nothing was sent.\(files)", glyph: "done")
+                    }
                 case .unconfirmed:
                     trace.record(.unconfirmed)
                     if let receipt { self.log.move(receipt, to: .unknown) }

@@ -62,7 +62,7 @@ struct RenderedImageExport {
         let staging = parent.appendingPathComponent(".add-to-claude-\(UUID().uuidString)", isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? manager.removeItem(at: staging) }
-        try Data(markdown.utf8).write(to: staging.appendingPathComponent("conversation.md"), options: .atomic)
+        try Data(HandoffFiles.withTurnIndex(markdown).utf8).write(to: staging.appendingPathComponent("conversation.md"), options: .atomic)
         for image in images {
             try image.png.write(to: staging.appendingPathComponent(image.name), options: .atomic)
         }

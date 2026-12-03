@@ -55,6 +55,10 @@ The arrows and what follows them are annotations, not part of the text. Lines wi
 
 The panel camera saves `conversation.md` and any visible image crops into a folder the user chooses. The Markdown starts with an image index linked by relative filenames such as `turn-2-image-1.png`. Each entry records the turn number, source message ID and visual position. Crops show the visible pixels, including the effects of clipping by the page. When no image matches a captured turn, the export contains Markdown only.
 
+## Selected files
+
+Preview, Copy, Save and Add can append an optional **Selected files** section. It carries files explicitly selected in the header's **Downloaded files…** list. Each available file has its local path, SHA-256 and initiating ChatGPT page when known. A missing or changed copy is reported on its own line. This section carries no turn number and leaves the conversation's verification and attachment line references intact.
+
 ## Lines and sections
 
 - **Title.** The conversation's title, on one line, with `<` and `>` escaped.
@@ -85,17 +89,24 @@ The panel camera saves `conversation.md` and any visible image crops into a fold
   - `expired`;
   - `available`.
 
-  A link follows when the source gave one. Once Add has saved a file, its line reads ``- <name> — `<absolute path>` · sha256 <hex>``. The path is in backticks; when it contains a backtick itself, double backticks are used. When every file has a copy and only the files kept the text partial, the source line reads `verification: verified`.
+  A link follows when the source gave one. Once Add has saved a file, its line reads ``- <name> — `<path>` · sha256 <hex>``: for a file-path hand-off, files saved in the same conversation folder use a portable relative path (`./<filename>`) so the folder can be moved into a project directory without breaking links; files outside that folder and inline pastes use the absolute path. The path is in backticks; when it contains a backtick itself, double backticks are used. When every file has a copy and only the files kept the text partial, the source line reads `verification: verified`.
 
-## For a terminal
+## File-path hand-off (default for composers and terminals)
 
-The text above goes to `handoff-<conversation>-<window>.add-to-claude.md` in the conversation's files folder: the first eight letters and digits of the ChatGPT conversation id (`unsaved-` and a per-Add value before it has one), then the first six of the terminal window's session id, and the clipboard receives one line naming it, with no newline, for the user to paste into the terminal:
+By default, Add writes the text above to `handoff-<conversation>-<window>-<scope>.add-to-claude.md` in the conversation's files folder: the first eight letters and digits of the ChatGPT conversation id (`unsaved-` and a per-Add value before it has one), the first six of the target window's session id, and a short scope tag (`all`, `t3`, `t3-7`, or `t2-9-3n`). Distinct incremental Adds append `-2`, `-3`, … rather than overwriting an earlier file; an Add with identical bytes reuses the existing file.
+
+The receiver gets one line naming that file, with no newline:
 
 ```text
-@"/Users/<you>/Downloads/Add to Claude/<conversation title>/handoff-6812a3f0-9f8e7d.add-to-claude.md"
+@"/Users/<you>/Downloads/Add to Claude/<conversation title>/handoff-6812a3f0-9f8e7d-all.add-to-claude.md"
 ```
 
-The path is absolute and never contains a control character or a character a shell acts on inside double quotes (`"`, `$`, backticks, `\`, `!`), so the line needs no escaping. The file is replaced by the next Add of the same conversation to the same terminal window, so a receiver should read it when the line arrives.
+- **Composer windows:** Add inserts this `@"<path>"` line into the message box by default so local agents can read the file on demand without flooding prompt context, and move or copy the folder into a project directory. Users can manually switch a composer to **Paste full text** from the scope pull-down or Settings.
+- **Terminal windows:** Add always puts this one line on the clipboard and brings the terminal forward for the user to paste; terminals never receive full text or automatic paste.
+
+The path is absolute and never contains a control character or a character a shell acts on inside double quotes (`"`, `$`, backticks, `\`, `!`), so the line needs no escaping. Unmodified files written by Add are removed by Clear History and once a day old; files edited or moved by the user or an agent are left alone.
+
+For larger hand-off files (at least 4 turns or 120 lines), Add inserts a `<!-- turn-index ... -->` HTML comment immediately before the first `## Turn` heading listing each turn's exact 1-based line range (`L<start>-L<end>`), heading, and short preview so local agents can jump-read specific turns without loading the entire file into context.
 
 ## Guarantees
 

@@ -153,6 +153,8 @@ function turnBody(turn, files, marks = null) {
   return out;
 }
 
+const turnHashCache = new WeakMap();
+
 function describeTurn(turn, position, files, body, hash) {
   let preview = '';
   let length = 0;
@@ -170,13 +172,22 @@ function describeTurn(turn, position, files, body, hash) {
     }
     space = false;
   }
+  const payload = `${turn.role}\n${body.join('\n')}`;
+  const cached = turnHashCache.get(turn);
+  let sha256;
+  if (cached && cached.payload === payload && cached.hashFn === hash) {
+    sha256 = cached.sha256;
+  } else {
+    sha256 = hash(payload);
+    turnHashCache.set(turn, { payload, hashFn: hash, sha256 });
+  }
   return {
     id: turn.id,
     role: turn.role,
     position,
     preview,
     files: files.map((file) => file.id),
-    sha256: hash(`${turn.role}\n${body.join('\n')}`),
+    sha256,
   };
 }
 

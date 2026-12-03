@@ -48,12 +48,91 @@ import Foundation
         check(HandoffFiles.name(conversation: nil, window: w1, unsaved: "AB12CD34") != HandoffFiles.name(conversation: nil, window: w1, unsaved: "EF56AB78"),
               "two chats with no id never share one")
         check(name("../$x/..", "window:../$") == "handoff-x.add-to-claude.md", "only letters and digits from either id")
+        check(HandoffFiles.name(conversation: a, window: w1, unsaved: "R1", scope: "t3-7") == "handoff-6812a3f0-9f8e7d-t3-7.add-to-claude.md", "scope tag included in filename")
+        let t = { (pos: Int) in TurnInfo(id: "m\(pos)", role: "user", position: pos, preview: "", sha256: String(repeating: "a", count: 64), files: []) }
+        check(HandoffFiles.scopeTag(turns: [t(1), t(2)], everything: true) == "all", "everything tag")
+        check(HandoffFiles.scopeTag(turns: [t(3)], everything: false) == "t3", "single turn tag")
+        check(HandoffFiles.scopeTag(turns: [t(3), t(4), t(5)], everything: false) == "t3-5", "contiguous turns tag")
+        check(HandoffFiles.scopeTag(turns: [t(2), t(5), t(9)], everything: false) == "t2-9-3n", "non-contiguous turns tag")
 
         guard case .success(let first) = store.write("# One\n", title: "Plan", name: name(a, w1)) else { return check(false, "first write") }
         check(first.lastPathComponent == name(a, w1) && first.deletingLastPathComponent().lastPathComponent == "Plan", "in the conversation's folder")
         check(try String(contentsOf: first) == "# One\n", "the text as given")
         guard case .success(let second) = store.write("# Two\n", title: "Plan", name: name(a, w1)) else { return check(false, "second write") }
-        check(try second == first && String(contentsOf: first) == "# Two\n", "one per conversation, replaced by each Add")
+        check(try second == first && String(contentsOf: first) == "# Two\n", "replace mode overwrites same name")
+
+        // Non-replacing mode preserves earlier incremental hand-offs and reuses identical content.
+        let scoped = HandoffFiles.name(conversation: a, window: w1, unsaved: "R1", scope: "t1-2")
+        guard case .success(let inc1) = store.write("# Batch 1\n", title: "Incremental", name: scoped, replace: false) else { return check(false, "inc1 write") }
+        guard case .success(let inc1Same) = store.write("# Batch 1\n", title: "Incremental", name: scoped, replace: false) else { return check(false, "inc1 identical reuse") }
+        check(inc1Same == inc1, "identical content reuses the same file")
+        guard case .success(let inc2) = store.write("# Batch 1 revised\n", title: "Incremental", name: scoped, replace: false) else { return check(false, "inc2 write") }
+        check(inc2 != inc1 && inc2.lastPathComponent == "handoff-6812a3f0-9f8e7d-t1-2-2.add-to-claude.md", "different content gets numbered suffix")
+        check(try String(contentsOf: inc1) == "# Batch 1\n" && String(contentsOf: inc2) == "# Batch 1 revised\n", "earlier incremental file stays intact")
+
+        // Turn index: omitted for short files, exact 1-based line ranges for multi-turn files.
+        let shortDoc = "# Small\n\n## Turn 1 — User\n<!-- source: m1 -->\n\nHi\n"
+        check(HandoffFiles.withTurnIndex(shortDoc) == shortDoc, "short hand-off omits turn index")
+        let fourTurns = """
+        # Plan
+
+        Source: <https://chatgpt.com/c/1> · 4 turns · verification: verified
+
+        ## Turn 1 — User
+        <!-- source: m1 -->
+
+        First question here
+
+        ## Turn 2 — Assistant
+        <!-- source: m2 -->
+
+        ```markdown
+        ## Turn 99 — Fake inside fence
+        ```
+
+        ## Turn 3 — User
+        <!-- source: m3 -->
+
+        Follow up -- with dashes
+
+        ## Turn 4 — Assistant
+        <!-- source: m4 -->
+
+        Final answer
+        """
+        let indexedDoc = HandoffFiles.withTurnIndex(fourTurns)
+        let indexedLines = indexedDoc.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        check(indexedDoc.contains("<!-- turn-index\n"), "4+ turns includes turn index")
+        check(indexedDoc.components(separatedBy: "Turn 99").count == 2, "fenced headings are not indexed")
+        // Verify each index line points at the exact `## Turn` line in the output.
+        let indexEntries = indexedLines.filter { $0.hasPrefix("L") && $0.contains(" | Turn ") }
+        check(indexEntries.count == 4, "exactly 4 turns indexed")
+        for entry in indexEntries {
+            let rangePart = entry.split(separator: " ")[0] // "L12-L16"
+            let nums = rangePart.dropFirst().split(separator: "-").compactMap { Int($0.replacingOccurrences(of: "L", with: "")) }
+            check(nums.count == 2 && indexedLines[nums[0] - 1].hasPrefix("## Turn "), "index start line points to exact turn heading: \(entry)")
+            check(nums[1] >= nums[0] && nums[1] <= indexedLines.count && !indexedLines[nums[1] - 1].isEmpty, "index end line is non-empty within bounds: \(entry)")
+        }
+        check(!indexedLines.first(where: { $0.contains("Follow up") && $0.hasPrefix("L") })!.contains("--"), "double dashes escaped inside HTML comment")
+
+        // Co-located files use portable `./<filename>` links when relativeTo is provided.
+        let convFolder = root.appendingPathComponent("Plan", isDirectory: true)
+        let sameDirFile = convFolder.appendingPathComponent("report.pdf")
+        let otherDirFile = root.appendingPathComponent("Elsewhere", isDirectory: true).appendingPathComponent("notes.txt")
+        let mdWithFiles = "# Plan\n\n### Files\n\n- report.pdf — download-needed\n- notes.txt — download-needed\n"
+        let prepWithFiles = Prepared(revision: UUID(), page: "https://chatgpt.com/c/1", markdown: mdWithFiles, title: "Plan",
+                                     turns: 1, files: 2, verification: "partial", issues: [],
+                                     attachments: [
+                                         Attachment(key: "f1", id: "f1", name: "report.pdf", label: "report.pdf", turn: 1, messageId: "m1", line: 4, check: -1),
+                                         Attachment(key: "f2", id: "f2", name: "notes.txt", label: "notes.txt", turn: 1, messageId: "m1", line: 5, check: -1),
+                                     ], verifiedWithFiles: false)
+        let sha = String(repeating: "a", count: 64)
+        let copies = ["f1": (path: sameDirFile, sha256: sha), "f2": (path: otherDirFile, sha256: sha)]
+        let (relText, _) = linkFiles(prepWithFiles, copies: copies, relativeTo: convFolder)
+        check(relText.contains("- report.pdf — `./report.pdf` · sha256 \(sha)"), "same-folder attachment uses relative ./ path")
+        check(relText.contains("- notes.txt — `\(otherDirFile.path)` · sha256 \(sha)"), "external attachment keeps absolute path")
+        let (absText, _) = linkFiles(prepWithFiles, copies: copies)
+        check(absText.contains("- report.pdf — `\(sameDirFile.path)` · sha256 \(sha)"), "inline mode keeps absolute path")
 
         // Two conversations with one title: two files, neither overwrites the other's.
         guard case .success(let other) = store.write("# Other\n", title: "Plan", name: name(b, w1)) else { return check(false, "same title") }

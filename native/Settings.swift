@@ -11,18 +11,36 @@ enum Preferences {
     static let shortcut = "ToggleShortcut"
     static let restoreLastWindow = "RestoreLastWindow"
     static let downloadOnAdd = "DownloadOnAdd"
+    static let deliveryMode = "DeliveryMode"
     /// Apps seen to ignore AX text insertion; Add pastes into them without waiting first.
     static let appsUsingPaste = ignoringKey
 
     static func register() {
         let defaults: [String: Any] = [keepPanelOpen: false, showAtLaunch: true, shortcut: Shortcut.none.rawValue,
-                                       restoreLastWindow: true, downloadOnAdd: true]
+                                       restoreLastWindow: true, downloadOnAdd: true,
+                                       deliveryMode: DeliveryMode.filePath.rawValue]
         UserDefaults.standard.register(defaults: defaults.merging(HistoryKeys.defaults) { $1 })
     }
 
     static var pinned: Bool {
         get { UserDefaults.standard.bool(forKey: keepPanelOpen) }
         set { UserDefaults.standard.set(newValue, forKey: keepPanelOpen) }
+    }
+}
+
+/// How Add delivers a conversation to a composer window. Terminals always receive a one-line file mention.
+enum DeliveryMode: String, CaseIterable, Identifiable {
+    case filePath = "file_path"
+    case pasteText = "paste_text"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .filePath: "File path (@\"…\")"
+        case .pasteText: "Paste full text"
+        }
+    }
+    static var current: DeliveryMode {
+        DeliveryMode(rawValue: UserDefaults.standard.string(forKey: Preferences.deliveryMode) ?? "") ?? .filePath
     }
 }
 
@@ -170,6 +188,7 @@ private struct SettingsView: View {
     @AppStorage(Preferences.shortcut) private var shortcut = Shortcut.none
     @AppStorage(Preferences.restoreLastWindow) private var restoreLast = true
     @AppStorage(Preferences.downloadOnAdd) private var downloadOnAdd = true
+    @AppStorage(Preferences.deliveryMode) private var deliveryMode = DeliveryMode.filePath
     @AppStorage(HistoryKeys.remember) private var rememberAdded = true
     @AppStorage(HistoryKeys.days) private var historyDays = 30
     @State private var confirmClear = false
@@ -206,6 +225,9 @@ private struct SettingsView: View {
             } header: { sectionHeader("General", glyph: "settings") }
 
             Section {
+                Picker("Add to composer as", selection: $deliveryMode) {
+                    ForEach(DeliveryMode.allCases) { Text($0.title).tag($0) }
+                }
                 Toggle("Start with the last window used", isOn: $restoreLast)
                 Toggle("Download the conversation's files when adding", isOn: $downloadOnAdd)
                 LabeledContent("Files folder") {

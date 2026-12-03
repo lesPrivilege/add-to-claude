@@ -25,6 +25,11 @@ import WebKit
         return result
     }
 
+    static func visibleViews(in view: NSView) -> [NSView] {
+        guard !view.isHidden else { return [] }
+        return [view] + view.subviews.flatMap { visibleViews(in: $0) }
+    }
+
     static let conversation = #"{"conversation_id":"one","title":"Synthetic chat","current_node":"a","mapping":{"root":{"parent":null,"children":["u"],"message":null},"u":{"parent":"root","children":["a"],"message":{"id":"u","author":{"role":"user"},"status":"finished_successfully","content":{"content_type":"text","parts":["Synthetic question."]}}},"a":{"parent":"u","children":[],"message":{"id":"a","author":{"role":"assistant"},"status":"finished_successfully","end_turn":true,"content":{"content_type":"text","parts":["Original **Markdown** 中文 ✓\n"]}}}}}"#
 
     static func forge(_ web: WKWebView) {
@@ -130,18 +135,20 @@ import WebKit
         let now = Date()
         let a = "https://chatgpt.com/c/a", b = "https://chatgpt.com/c/b"
         let fromA = FileLink(url: URL(string: "https://chatgpt.com/a.md")!, name: "report.md", seen: now, page: a)
-        check(chooseLink(["file-a|": fromA], for: report, on: b, nameIsUnique: true, now: now) == nil,
+        check(chooseLink(["file-a|": fromA], for: report, on: b, now: now) == nil,
               "a same-name link fetched in another conversation is never used")
-        check(chooseLink(["sandbox:/mnt/data/report.md|a1": fromA], for: report, on: b, nameIsUnique: true, now: now) == nil,
+        check(chooseLink(["sandbox:/mnt/data/report.md|a1": fromA], for: report, on: b, now: now) == nil,
               "a sandbox path repeated in another conversation is never used")
         let fromB = FileLink(url: URL(string: "https://chatgpt.com/b.md")!, name: "report.md", seen: now, page: b)
-        check(chooseLink(["file-a|": fromA, "file-b|": fromB], for: report, on: b, nameIsUnique: true, now: now)?.url == fromB.url,
-              "the same-name link from this conversation is used")
-        check(chooseLink(["file-b|": fromB], for: report, on: b, nameIsUnique: false, now: now) == nil,
-              "a name shared by two files in this conversation is not enough")
-        check(chooseLink(["sandbox:/mnt/data/report.md|b1": fromB], for: report, on: b, nameIsUnique: false, now: now)?.url == fromB.url,
+        check(chooseLink(["file-a|": fromA, "file-b|": fromB], for: report, on: b, now: now) == nil,
+              "a same-name link from this conversation cannot resolve an unrelated attachment")
+        let asset = Attachment(key: "2:b", id: "file-service://file-b", name: "report.md", label: "report.md", turn: 2,
+                               messageId: "b1", line: 9, check: -1)
+        check(chooseLink(["file-b|": fromB], for: asset, on: b, now: now)?.url == fromB.url,
+              "a provider asset pointer can use the link fetched for its exact normalized file ID")
+        check(chooseLink(["sandbox:/mnt/data/report.md|b1": fromB], for: report, on: b, now: now)?.url == fromB.url,
               "an exact file and message match is used")
-        check(chooseLink(["sandbox:/mnt/data/report.md|b1": fromB], for: report, on: b, nameIsUnique: true,
+        check(chooseLink(["sandbox:/mnt/data/report.md|b1": fromB], for: report, on: b,
                          now: now.addingTimeInterval(300)) == nil, "a stale link is not used")
     }
 
@@ -157,8 +164,14 @@ import WebKit
             (() => {
               const body = \(String(data: try! JSONSerialization.data(withJSONObject: [conversation], options: .fragmentsAllowed), encoding: .utf8)!.dropFirst().dropLast());
               window.fetch = async (input) => {
-                const response = new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
-                Object.defineProperty(response, 'url', { value: new URL(typeof input === 'string' ? input : input.url, location.href).href });
+                const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+                if (url.pathname.endsWith('/interpreter/download')) {
+                  window.syntheticLinkPending = true;
+                  return new Promise(() => {});
+                }
+                const response = new Response(window.syntheticConversationBody ?? body,
+                  { status: 200, headers: { 'content-type': 'application/json' } });
+                Object.defineProperty(response, 'url', { value: url.href });
                 return response;
               };
             })();
@@ -169,7 +182,7 @@ import WebKit
         try! FileManager.default.copyItem(at: built.appendingPathComponent("bridge.js"), to: scripts.appendingPathComponent("bridge.js"))
 
         var webView: WKWebView?
-        let chat = ChatController(scripts: scripts) { web in
+        let chat = ChatController(scripts: scripts, downloadFolder: { _ in scripts.appendingPathComponent("downloads") }) { web in
             webView = web
             web.loadHTMLString("<!doctype html><title>Synthetic</title><main>Chat</main>", baseURL: URL(string: "https://chatgpt.com/c/one")!)
         }
@@ -225,17 +238,36 @@ import WebKit
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         check(chat.prepared == nil, "a response for a conversation no longer shown is not prepared")
 
+        func retryButton() -> NSButton? {
+            visibleViews(in: chat.bar.view).compactMap { $0 as? NSButton }.first { $0.title == "Retry Capture" }
+        }
+        check(retryButton() == nil, "Retry Capture is hidden while waiting for a conversation")
+        _ = evaluate(web, """
+            window.syntheticConversationBody = '{';
+            void fetch('/backend-api/conversation/another');
+            true
+            """)
+        pump(until: { retryButton() != nil }, "an unavailable capture offers Retry Capture")
+        _ = evaluate(web, "delete window.syntheticConversationBody; true")
+
         window.orderFront(nil)
         _ = evaluate(web, """
+            document.head.appendChild(document.createElement('style')).id = 'synthetic-retry-style';
             document.querySelector('main').innerHTML =
               '<div data-message-author-role="user" data-message-id="u2">Synthetic request</div>' +
               '<div data-message-author-role="assistant" data-message-id="a2"><canvas width="128" height="64"></canvas></div>' +
-              '<button data-testid="stop-button">Stop</button>';
+              '<button data-testid="stop-button">Stop</button><textarea>Unsent draft</textarea>';
             const brush = document.querySelector('canvas').getContext('2d');
             brush.fillStyle = 'red'; brush.fillRect(0, 0, 128, 64); true
             """)
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         check(chat.prepared == nil, "the visible stream does not prepare a handoff before it ends")
+        retryButton()?.performClick(nil)
+        pump(until: {
+            visibleViews(in: chat.bar.view).compactMap { $0 as? NSTextField }
+                .contains { $0.stringValue == "No readable content yet. Try again shortly." }
+        }, "retry during a reply explains that there is no readable content yet")
+        check(chat.prepared == nil && retryButton() != nil, "a streaming retry keeps the capture unavailable and retryable")
         var capture: ChatController.VisibleCapture?
         chat.captureVisibleChat(page: "https://chatgpt.com/c/another") { capture = $0 }
         pump(until: { capture != nil }, "an explicit capture completes during the reply")
@@ -256,8 +288,18 @@ import WebKit
                   "the export's relative link resolves to the written PNG")
         } else { check(false, "visible canvas capture works in WKWebView: \(String(describing: capture))") }
         check(chat.prepared == nil, "explicit export does not publish a streaming draft to Add")
-        _ = evaluate(web, "document.querySelector('[data-testid=stop-button]').remove(); true")
-        pump(until: { chat.prepared?.turns == 2 }, "the stopped page becomes available without reloading")
+        // A CSSOM update hides the stop control without causing a DOM mutation for the watcher.
+        _ = evaluate(web, """
+            document.querySelector('#synthetic-retry-style').sheet.insertRule('[data-testid=stop-button] { display: none }');
+            true
+            """)
+        check(chat.prepared == nil, "the page still needs a capture")
+        retryButton()?.performClick(nil)
+        pump(until: { chat.prepared?.turns == 2 }, "Retry Capture recovers the stopped page in place")
+        check(chat.prepared?.verification == "unverified" && retryButton() == nil,
+              "the result identifies the rendered fallback and dismisses Retry Capture")
+        check(evaluate(web, "document.querySelector('textarea')?.value") as? String == "Unsent draft",
+              "retry preserves the page and its unsent text")
 
         let fetcher = FileFetcher(web: web)
         let fileBytes = Data("synthetic attachment".utf8)
@@ -270,6 +312,7 @@ import WebKit
               downloaded?.sha256 == SHA256.hash(data: fileBytes).map { String(format: "%02x", $0) }.joined(),
               "attachment completion reports the bytes written and their SHA-256")
 
+        testPageDownloads(chat, web: web)
         linkedFiles()
         fileLinkChoice()
         checkCounts()
@@ -277,5 +320,88 @@ import WebKit
         diagnostics()
         print("PASS: \(checks) WebKit checks in a real WKWebView")
         exit(0)
+    }
+
+    static func testPageDownloads(_ chat: ChatController, web: WKWebView) {
+        let chatPage = "https://chatgpt.com/c/one"
+        let spacePage = "https://chatgpt.com/space/synthetic-item"
+        let fixture = String(data: try! JSONSerialization.data(withJSONObject: [conversation]), encoding: .utf8)!
+        _ = evaluate(web, """
+            (() => {
+              history.pushState(null, '', '/c/one');
+              document.querySelector('main').textContent = '';
+              const value = JSON.parse(\(fixture)[0]);
+              value.mapping.a.message.content.parts.push('See [report.md](sandbox:/mnt/data/report.md)');
+              window.syntheticConversationBody = JSON.stringify(value);
+              void fetch('/backend-api/conversation/one');
+              return true;
+            })()
+            """)
+        pump(until: { chat.prepared?.page == chatPage && chat.prepared?.attachments.first?.name == "report.md" },
+             "the chat lists a synthetic report attachment")
+
+        let download = """
+            (text) => {
+              const link = document.createElement('a');
+              link.href = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
+              link.download = 'report.md';
+              document.body.append(link);
+              link.click();
+            }
+            """
+        _ = evaluate(web, "(\(download))('first page download'); true")
+        pump(until: { chat.downloadedArtifacts.count == 1 }, "a user download finishes through the panel's WebKit")
+        let first = chat.downloadedArtifacts[0]
+        check(first.source == chatPage && chat.selectedDownloads(for: chatPage).isEmpty,
+              "the candidate records its chat source and starts unselected")
+        let before = chat.bar.withFiles(chat.prepared!, nil).0
+        check(before.contains("report.md — download-needed") && !before.contains(first.sha256),
+              "a same-name page download does not mark the conversation attachment as downloaded")
+
+        _ = evaluate(web, "void fetch('/backend-api/me', { headers: { authorization: 'Bearer synthetic' } }); true")
+        var resolutionFinished = false
+        chat.bar.downloadFiles([chat.prepared!.attachments[0].key]) { resolutionFinished = true }
+        pump(until: { evaluate(web, "window.syntheticLinkPending === true") as? Bool == true },
+             "the requested file link is waiting for a response")
+        _ = evaluate(web, "history.pushState(null, '', '/space/synthetic-item?disposable=redacted#preview'); true")
+        pump(until: { chat.prepared == nil }, "Space is separate from the prepared chat")
+        check(resolutionFinished, "leaving the chat releases its pending file request without waiting for timeout")
+        check(!chat.includeDownload(first.id, on: chatPage, include: true),
+              "a stale selection from the previous chat is refused")
+        _ = evaluate(web, "(\(download))('second page download'); true")
+        pump(until: { chat.downloadedArtifacts.count == 2 }, "Space download finishes without a prepared chat")
+        let second = chat.downloadedArtifacts[1]
+        check(second.source == spacePage && second.path != first.path && second.sha256 != first.sha256 &&
+              (try? String(contentsOf: second.path, encoding: .utf8)) == "second page download",
+              "same-name downloads retain different bytes and the canonical Space item source")
+
+        _ = evaluate(web, "history.pushState(null, '', '/c/one'); void fetch('/backend-api/conversation/one'); true")
+        pump(until: { chat.prepared?.page == chatPage }, "return to the chat")
+        check(chat.includeDownload(second.id, on: chatPage, include: true),
+              "the exact Space file can be selected for this chat")
+        let selected = chat.bar.selectedDownloads(chat.prepared!)
+        let text = includingArtifacts(selected, in: chat.bar.withFiles(chat.prepared!, nil).0)
+        check(selected.map(\.id) == [second.id] && text.contains("## Selected files") &&
+              text.contains(second.sha256) && text.contains(spacePage) && !text.contains(first.sha256) &&
+              text.contains("report.md — download-needed"),
+              "the hand-off carries the chosen file and leaves the unrelated attachment check in place")
+        try! Data("changed bytes".utf8).write(to: second.path)
+        let changed = includingArtifacts(selected, in: before)
+        check(changed.contains("local file missing or changed") && !changed.contains(second.path.path) &&
+              !changed.contains(second.sha256), "a changed local file is no longer presented as verified bytes")
+        let folder = second.path.deletingLastPathComponent()
+        let reserved = folder.appendingPathComponent("next.txt")
+        check(freePath(in: folder, for: "next.txt", reserved: [reserved]).lastPathComponent == "next 2.txt",
+              "another download cannot claim a reserved destination before the file exists")
+        let large = folder.appendingPathComponent("large")
+        try! Data().write(to: large)
+        let handle = try! FileHandle(forWritingTo: large)
+        try! handle.truncate(atOffset: 26 * 1024 * 1024)
+        try! handle.close()
+        check(artifactDigest(of: large) == nil, "a completed file larger than 25 MiB cannot be included as an artifact")
+        check(downloadSourcePage(URL(string: "https://chatgpt.com:8443/space/item")) == nil &&
+              downloadSourcePage(URL(string: "https://user@chatgpt.com/space/item")) == nil &&
+              downloadSourcePage(URL(string: "https://elsewhere.invalid/space/item")) == nil,
+              "source provenance excludes nonstandard ports, credentials and external origins")
     }
 }

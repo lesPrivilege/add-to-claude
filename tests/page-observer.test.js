@@ -535,7 +535,8 @@ test('pages loaded while scrolling up are merged into one complete conversation'
 
 test('file links are requested with the page session only when the app asks, and never leave the page', async () => {
   const h = harness();
-  h.ask({ kind: 'resolve', files: [{ id: 'file-abc', messageId: 'm1' }] });
+  const pageUrl = 'https://chatgpt.com/c/a';
+  h.ask({ kind: 'resolve', pageUrl, files: [{ id: 'file-abc', messageId: 'm1' }] });
   await tick();
   assert.equal(h.requests.length, 0, 'no request before the page has used its own session');
   assert.equal(h.messages.at(-1).kind, 'file-missing');
@@ -547,6 +548,7 @@ test('file links are requested with the page session only when the app asks, and
   });
   h.ask({
     kind: 'resolve',
+    pageUrl,
     files: [
       { id: 'sandbox:/mnt/data/report one.md', messageId: 'm2' },
       { id: 'https://example.com/x', messageId: 'm3' },
@@ -588,6 +590,19 @@ test('file links are requested with the page session only when the app asks, and
     )?.status,
     'unsupported',
   );
+});
+
+test('a queued download resolution cannot run on a different conversation', async () => {
+  const h = harness();
+  void window_fetch(h, 'https://chatgpt.com/backend-api/me', { authorization: 'Bearer synthetic' });
+  h.navigate('/c/other');
+  h.ask({
+    kind: 'resolve',
+    pageUrl: 'https://chatgpt.com/c/a',
+    files: [{ id: 'sandbox:/mnt/data/report.md', messageId: 'm1' }],
+  });
+  await tick();
+  assert.equal(h.requests.length, 1, 'no credentialed file request after leaving its page');
 });
 
 function window_fetch(h, url, headers) {

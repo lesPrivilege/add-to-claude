@@ -149,10 +149,15 @@ enum SourceState {
     /// `replying`: a reply is streaming in this same conversation. The preparation stays usable until
     /// the next one replaces it.
     case ready(Prepared, replying: Bool = false)
-    case unavailable(String)
+    case unavailable(String, retryPage: String? = nil)
 
     var prepared: Prepared? {
         if case .ready(let prepared, _) = self { return prepared }
+        return nil
+    }
+
+    var retryPage: String? {
+        if case .unavailable(_, let page) = self { return page }
         return nil
     }
 
@@ -185,7 +190,7 @@ enum SourceState {
     /// as what was read; a failed reply or replay leaves nothing shown that may not hold.
     func failed(_ reason: String, on page: String, refetch: Bool) -> SourceState {
         if refetch, let kept = prepared, kept.page == page { return .ready(kept) }
-        return .unavailable(reason)
+        return .unavailable(reason, retryPage: page)
     }
 
     /// The panel's address is now `page` (nil: not a chat page).
@@ -195,6 +200,7 @@ enum SourceState {
         // The observer can report a new chat before WebKit updates the URL.
         case .ready(let kept, _) where kept.page == page: return self
         case .replying(let on) where on == page: return self
+        case .unavailable(_, let on) where on == page: return self
         // A new chat is given its address while its first reply streams: still that reply.
         case .replying(let on) where isChatRoot(URL(string: on)) && sourceConversationId(page) != nil:
             return .replying(page: page)
@@ -212,13 +218,23 @@ struct FileRow {
 
 /// Each saved file's line points at its local copy, and a "download this file" check goes once
 /// every file it was about has a copy. When only the files kept it partial, it reads verified.
-func linkFiles(_ prepared: Prepared, copies: [String: (path: URL, sha256: String)]) -> (String, String) {
+/// When `baseFolder` is given, copies living in that exact folder are written as `./<filename>` so the
+/// hand-off folder can be moved into a project directory without breaking links.
+func linkFiles(_ prepared: Prepared, copies: [String: (path: URL, sha256: String)],
+               relativeTo baseFolder: URL? = nil) -> (String, String) {
     guard !prepared.attachments.isEmpty else { return (prepared.markdown, "") }
     var lines = prepared.markdown.components(separatedBy: "\n")
     var linked = Set<String>(), dropped = Set<Int>()
+    let base = baseFolder?.standardizedFileURL
     for file in prepared.attachments where lines.indices.contains(file.line) {
         guard let copy = copies[file.key] else { continue }
-        let path = copy.path.path.contains("`") ? "`` \(copy.path.path) ``" : "`\(copy.path.path)`"
+        let rawPath: String
+        if let base, copy.path.deletingLastPathComponent().standardizedFileURL == base {
+            rawPath = "./" + copy.path.lastPathComponent
+        } else {
+            rawPath = copy.path.path
+        }
+        let path = rawPath.contains("`") ? "`` \(rawPath) ``" : "`\(rawPath)`"
         lines[file.line] = "- \(file.label) — \(path) · sha256 \(copy.sha256)"
         linked.insert(file.key)
     }

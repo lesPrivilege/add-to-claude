@@ -1,5 +1,17 @@
 # Support matrix
 
+## Retry Capture
+
+`npm test` passed 152 checks, `npm run test:browser` passed 22 in headless Chromium, and `npm run test:native` passed 128 delivery, 92 WKWebView, 77 bar and 65 Accessibility checks. A synthetic WKWebView fixture recovered through the button once the reply settled and preserved the draft. Chromium checked that retry issued no extra requests and preserved the final network branch and conversation identity.
+
+An independent review found that retry could read a reply before its final render settled. Retry now observes the same quiet period as automatic capture. The eight capture tests in Chromium and the 92 WKWebView checks passed again after this change. The unavailable bar was checked in light and dark AppKit renders. A signed-in retry remains unverified.
+
+## Selected files and quieter hand-offs
+
+The development build passed 152 unit tests, 22 headless Chromium tests, and the native suites with 128 delivery, 82 WKWebView, 77 bar and 65 Accessibility checks. The WebKit fixture downloads different same-name files from synthetic ChatGPT and Space routes, rejects a stale selection, releases a pending link request on navigation and includes only the chosen file. It also checks changed files, the size limit and reserved download paths. Unit fixtures cover exact text deduplication, folded messages and nested code fences.
+
+The downloaded-files popover was rendered in light and dark AppKit fixtures with empty and scrolling lists. The independent review checked selection, exact file matching, source validation and route changes during a synthetic WebKit download. The local preview passed strict signature verification. A signed-in Space download and external-browser hand-off remain unverified.
+
 ## ChatGPT capture follow-up (2026-11-30)
 
 The performance comparison uses the working tree at the start of this follow-up as the baseline. It ran on the local Mac with synthetic content only.

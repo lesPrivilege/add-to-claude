@@ -121,13 +121,13 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
     return null;
   };
   // Up to four links at a time, so a conversation with many files answers well within the wait.
-  const resolveFiles = async (files) => {
-    const conversationId = surface()?.id;
-    // The page the links were asked for, even if the user has moved on when they arrive.
-    const pageUrl = location.origin + location.pathname;
+  const resolveFiles = async (pageUrl, files) => {
+    const selected = surface();
+    if (!selected?.id || selected.pageUrl !== pageUrl) return;
     const queue = Array.isArray(files) ? files.slice(0, 200) : [];
     const worker = async () => {
-      while (queue.length) await resolveOne(queue.shift(), conversationId, pageUrl);
+      while (queue.length && surface()?.pageUrl === pageUrl)
+        await resolveOne(queue.shift(), selected.id, pageUrl);
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
   };
@@ -172,7 +172,7 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
     });
   };
   port.onmessage = ({ data }) => {
-    if (data?.kind === 'resolve') void resolveFiles(data.files);
+    if (data?.kind === 'resolve') void resolveFiles(data.pageUrl, data.files);
   };
   // Quiet leaves the app showing its result; the caller then posts a result or `changed`.
   const invalidate = (keepBase = false, quiet = false) => {

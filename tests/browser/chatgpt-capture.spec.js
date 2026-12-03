@@ -153,6 +153,8 @@ test('a quick SPA route change cannot claim the outgoing DOM; image-only turns s
     history.pushState(null, '', '/c/next');
   }, answer('outgoing message'));
   await page.waitForTimeout(500);
+  expect(await page.evaluate((url) => addToClaudeRetryCapture(url), url)).toBe(false);
+  expect(await page.evaluate(() => addToClaudeRetryCapture(location.href))).toBe(false);
   expect(await current()).toBeUndefined();
   await page.locator('main').evaluate((main, html) => {
     main.innerHTML = html;
@@ -181,10 +183,14 @@ test('a continuously changing reply is compiled only after the stop control disa
   });
   await page.waitForTimeout(1800);
   expect(await current()).toBeUndefined();
-  await page.evaluate(() => {
+  const premature = await page.evaluate(async () => {
     clearInterval(window.syntheticStream);
     document.querySelector('[data-testid="stop-button"]').remove();
+    // The mutation observer has a chance to start the quiet period before the manual read.
+    await Promise.resolve();
+    return addToClaudeRetryCapture(location.href);
   });
+  expect(premature).toBe(false);
   await expect.poll(async () => (await current())?.markdown).toContain('Visible token');
   expect(await page.evaluate(() => handoffs.filter(({ kind }) => kind === 'ready').length)).toBe(1);
 });
@@ -294,6 +300,11 @@ for (const matchingId of [true, false]) {
     expect((await current()).markdown).toContain('The **final** answer from the network.');
     expect((await current()).markdown.includes('Mounted widget value')).toBe(matchingId);
     expect(await readyCount()).toBe(before + 2);
+
+    expect(await page.evaluate((url) => addToClaudeRetryCapture(url), url)).toBe(true);
+    expect(await readyCount()).toBe(before + 3);
+    expect((await current()).markdown).toContain('The **final** answer from the network.');
+    expect((await current()).markdown.includes('Mounted widget value')).toBe(matchingId);
 
     const conversationEndpoint = 'https://chatgpt.com/backend-api/conversations/visible';
     await page.route(conversationEndpoint, (route) => {

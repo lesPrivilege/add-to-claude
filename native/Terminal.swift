@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CryptoKit
 
 // Terminal windows as destinations. A terminal may be showing a shell rather than an agent, so it never
 // receives the conversation itself: Add writes the text to a hand-off file, puts one line naming that
@@ -58,17 +59,30 @@ func handoffMention(_ path: String) -> String? {
 final class HandoffFiles {
     static let shared = HandoffFiles(defaults: .standard, folder: FilesFolder.folder(for:))
 
-    /// `handoff-<first 8 of the conversation id>-<first 6 of the window session>.add-to-claude.md`: two
-    /// conversations with one title, or one conversation added to two terminal windows, never share a file.
+    /// Short scope tag for a hand-off file name: `all`, `t3`, `t3-7`, or `t3-9-4n`.
+    static func scopeTag(turns: [TurnInfo], everything: Bool) -> String {
+        if everything { return "all" }
+        guard let first = turns.first?.position, let last = turns.last?.position else { return "" }
+        if turns.count == 1 { return "t\(first)" }
+        if last - first + 1 == turns.count { return "t\(first)-\(last)" }
+        return "t\(first)-\(last)-\(turns.count)n"
+    }
+
+    /// `handoff-<first 8 of the conversation id>-<first 6 of the window session>[-<scope>].add-to-claude.md`:
+    /// two conversations with one title, or one conversation added to two windows, never share a file.
     /// A chat with no id yet is `unsaved-` plus the start of `unsaved`, a value that changes with each Add.
-    static func name(conversation: String?, window: String, unsaved: String) -> String {
+    static func name(conversation: String?, window: String, unsaved: String, scope: String = "") -> String {
         let plain = { (text: String, count: Int) in
             String(text.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) && $0.isASCII }.prefix(count)).lowercased()
         }
+        let cleanScope = String(scope.unicodeScalars.filter {
+            (CharacterSet.alphanumerics.contains($0) || $0 == "-") && $0.isASCII
+        }.prefix(20)).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         let id = plain(conversation ?? "", 8)
         let source = id.isEmpty ? "unsaved-" + plain(unsaved, 6) : id
         let target = plain(window.hasPrefix("window:") ? String(window.dropFirst(7)) : window, 6)
-        return "handoff-\(source)\(target.isEmpty ? "" : "-" + target).add-to-claude.md"
+        let parts = [source, target, cleanScope].filter { !$0.isEmpty }
+        return "handoff-\(parts.joined(separator: "-")).add-to-claude.md"
     }
 
     private let key = "HandoffFiles"
@@ -97,21 +111,117 @@ final class HandoffFiles {
         return hash(URL(fileURLWithPath: path)) == String(recorded)
     }
 
-    /// Writes the hand-off file `name` in the conversation's folder, replacing the one Add wrote there
-    /// before, and returns its path. A path a one-line mention cannot carry is refused before anything is written.
-    func write(_ markdown: String, title: String, name: String) -> Result<URL, HandoffFileError> {
-        guard markdown.utf8.count <= maximumMarkdownBytes else { return .failure(.tooLarge) }
+    /// Adds a compact `<!-- turn-index ... -->` comment before the first `## Turn` heading for larger
+    /// hand-off files (at least 4 turns or 120 lines), giving local agents exact 1-based line ranges
+    /// so they can jump-read specific turns without loading the whole file into context.
+    static func withTurnIndex(_ markdown: String) -> String {
+        let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var turnStarts: [(index: Int, heading: String)] = []
+        var filesStart: Int?
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 0
+        for (i, line) in lines.enumerated() {
+            let trimmed = line.drop(while: { $0 == " " })
+            if trimmed.count >= 3 && (trimmed.first == "`" || trimmed.first == "~") {
+                let ch = trimmed.first!
+                let run = trimmed.prefix(while: { $0 == ch }).count
+                if !inFence {
+                    inFence = true
+                    fenceChar = ch
+                    fenceLen = run
+                } else if ch == fenceChar && run >= fenceLen && trimmed.dropFirst(run).allSatisfy({ $0 == " " }) {
+                    inFence = false
+                }
+            }
+            guard !inFence else { continue }
+            if line.hasPrefix("## Turn ") {
+                turnStarts.append((i, String(line.dropFirst(3))))
+            } else if !turnStarts.isEmpty && (line == "## Files" || line == "## Selected files") && filesStart == nil {
+                filesStart = i
+            }
+        }
+        guard !turnStarts.isEmpty, turnStarts.count >= 4 || lines.count >= 120 else { return markdown }
+        let insertAt = turnStarts[0].index
+        let addedLines = turnStarts.count + 3 // "<!-- turn-index", N entries, "-->", blank line
+        var entries: [String] = ["<!-- turn-index"]
+        for (idx, start) in turnStarts.enumerated() {
+            let nextStart = idx + 1 < turnStarts.count ? turnStarts[idx + 1].index : (filesStart ?? lines.count)
+            var end = nextStart - 1
+            while end > start.index && lines[end].isEmpty { end -= 1 }
+            let previewSlice = start.index < end ? Array(lines[(start.index + 1)...min(end, lines.count - 1)]) : []
+            let preview = previewSlice.first { line in
+                let t = line.trimmingCharacters(in: .whitespaces)
+                return !t.isEmpty && !t.hasPrefix("<!--") && !t.hasPrefix("_Content:")
+            }.map { raw -> String in
+                let collapsed = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                    .replacingOccurrences(of: "--", with: "- -")
+                return collapsed.count > 72 ? String(collapsed.prefix(71)) + "…" : collapsed
+            } ?? ""
+            let lineRange = "L\(start.index + 1 + addedLines)-L\(end + 1 + addedLines)"
+            let safeHeading = start.heading.replacingOccurrences(of: "--", with: "- -")
+            entries.append(preview.isEmpty ? "\(lineRange) | \(safeHeading)" : "\(lineRange) | \(safeHeading) | \(preview)")
+        }
+        entries.append("-->")
+        entries.append("")
+        var out = lines
+        out.insert(contentsOf: entries, at: insertAt)
+        return out.joined(separator: "\n")
+    }
+
+    /// Writes the hand-off file `name` in the conversation's folder and returns its path.
+    /// When `replace` is true, replaces an unmodified file Add previously wrote at `name`.
+    /// When `replace` is false, reuses an identical file Add wrote, or picks the next free `-2`, `-3`…
+    /// suffix so earlier incremental hand-offs stay intact. A path a one-line mention cannot carry is
+    /// refused before anything is written, and a foreign or edited file is never overwritten.
+    func write(_ markdown: String, title: String, name: String, replace: Bool = true) -> Result<URL, HandoffFileError> {
+        let indexed = Self.withTurnIndex(markdown)
+        guard indexed.utf8.count <= maximumMarkdownBytes else { return .failure(.tooLarge) }
+        let data = Data(indexed.utf8)
+        let contentHash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let directory = folder(title)
-        let path = directory.appendingPathComponent(name)
-        guard handoffMention(path.path) != nil else { return .failure(.unsafePath) }
-        if FileManager.default.fileExists(atPath: path.path) && !isOurs(path.path) { return .failure(.taken(path)) }
+        let initial = directory.appendingPathComponent(name)
+        guard handoffMention(initial.path) != nil else { return .failure(.unsafePath) }
+
+        let targetPath: URL
+        if replace {
+            if FileManager.default.fileExists(atPath: initial.path) && !isOurs(initial.path) {
+                return .failure(.taken(initial))
+            }
+            targetPath = initial
+        } else {
+            let suffix = ".add-to-claude.md"
+            let stem = name.hasSuffix(suffix) ? String(name.dropLast(suffix.count)) : (name as NSString).deletingPathExtension
+            let ext = name.hasSuffix(suffix) ? suffix : {
+                let raw = (name as NSString).pathExtension
+                return raw.isEmpty ? "" : "." + raw
+            }()
+            var chosen: URL?
+            for index in 1...500 {
+                let candidateName = index == 1 ? name : "\(stem)-\(index)\(ext)"
+                let candidate = directory.appendingPathComponent(candidateName)
+                guard handoffMention(candidate.path) != nil else { return .failure(.unsafePath) }
+                if !FileManager.default.fileExists(atPath: candidate.path) {
+                    chosen = candidate
+                    break
+                }
+                guard isOurs(candidate.path) else { return .failure(.taken(candidate)) }
+                if hash(candidate) == contentHash {
+                    written[candidate.path] = "\(now().timeIntervalSince1970) \(contentHash)"
+                    return .success(candidate)
+                }
+            }
+            guard let chosen else { return .failure(.notWritable) }
+            targetPath = chosen
+        }
+
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try Data(markdown.utf8).write(to: path, options: .atomic)
+            try data.write(to: targetPath, options: .atomic)
         } catch { return .failure(.notWritable) }
-        guard let sha = hash(path) else { return .failure(.notWritable) }
-        written[path.path] = "\(now().timeIntervalSince1970) \(sha)"
-        return .success(path)
+        guard let sha = hash(targetPath) else { return .failure(.notWritable) }
+        written[targetPath.path] = "\(now().timeIntervalSince1970) \(sha)"
+        return .success(targetPath)
     }
 
     /// Removes the hand-off files written more than `age` seconds ago (all of them for 0). A file that

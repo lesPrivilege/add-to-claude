@@ -217,6 +217,7 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
     return {
       schedule() {},
       startReply() {},
+      retry() {},
       read() {},
       media() {
         return [];
@@ -254,7 +255,7 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
     const seen = owner.get(row);
     return seen?.id === id ? seen.page : undefined;
   };
-  const capture = (requested = false, probeOnly = false) => {
+  const capture = ({ requested = false, probeOnly = false, retry = false } = {}) => {
     let source;
     try {
       source = originalSource(currentURL());
@@ -332,6 +333,7 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
     const title = clean(document.title).trim().slice(0, 500) || 'ChatGPT conversation';
     const next = { source, title, turns, streaming, networkPending, truncated };
     if (requested) return next;
+    if (retry && !turns.length) return;
     const sameTurns =
       previous?.source.pageUrl === selected &&
       previous.truncated === truncated &&
@@ -350,10 +352,10 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
       previous.title === title &&
       previous.streaming === streaming &&
       previous.networkPending === networkPending;
-    if (unchanged || (!turns.length && !previous?.turns.length)) return;
+    if ((!retry && unchanged) || (!turns.length && !previous?.turns.length)) return;
     if (!sameTurns) revision++;
     previous = { ...next, revision };
-    onSnapshot(previous);
+    return onSnapshot(previous, retry);
   };
   const quietPeriod = 400;
   const check = () => {
@@ -365,7 +367,7 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
     }
     // During a burst, only look for the stop control, at most once per quiet period.
     // Seeing it once lets a settled DOM fall back when the observer's transport is still open.
-    if (networkReplying() && !sawStreaming) capture(false, true);
+    if (networkReplying() && !sawStreaming) capture({ probeOnly: true });
     const delay = networkReplying() && !sawStreaming ? quietPeriod : remaining;
     timer = setTimeout(check, delay);
   };
@@ -525,7 +527,13 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
     startReply() {
       sawStreaming = false;
     },
-    read: () => capture(true),
+    retry() {
+      // Stop can disappear before the final render. Let the scheduled capture settle first.
+      if (performance.now() < quietUntil) return;
+      cache = new WeakMap();
+      return capture({ retry: true });
+    },
+    read: () => capture({ requested: true }),
     media,
   };
 }

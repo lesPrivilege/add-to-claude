@@ -43,29 +43,59 @@ if (handler && window === top) {
     page,
     observed = snapshot,
     keepOriginalBranch = observed?.revision === supersededDomRevision,
+    force = false,
   ) => {
+    if (
+      !force &&
+      displayed &&
+      last?.page === page &&
+      last.original === original &&
+      last.observed === observed &&
+      last.keepOriginalBranch === keepOriginalBranch
+    )
+      return true;
     const model = read(observed, { keepOriginalBranch });
     if (!model || model.source.url !== page) return false;
-    if (displayed && last?.page === page && last.model === model) return true;
+    if (!force && displayed && last?.page === page && last.model === model) return true;
     const result = compile(null, model);
     const { markdown, ...summary } = result;
     const key = JSON.stringify(summary);
-    if (displayed && last?.page === page && last.markdown === markdown && last.key === key)
+    if (
+      !force &&
+      displayed &&
+      last?.page === page &&
+      last.markdown === markdown &&
+      last.key === key
+    ) {
+      last = { ...last, original, observed, keepOriginalBranch };
       return true;
-    last = { page, model, turnList: result.turnList, markdown, key };
+    }
+    last = {
+      page,
+      model,
+      original,
+      observed,
+      keepOriginalBranch,
+      turnList: result.turnList,
+      markdown,
+      key,
+    };
     displayed = true;
     handler.postMessage({ kind: 'ready', page, ...result });
     return true;
   };
   const visible = watchChatGPTDom(
-    (next) => {
+    (next, retry) => {
       if (next.source.pageUrl !== currentPage()) return;
       selectPage(next.source.pageUrl);
-      if (next.revision === supersededDomRevision) return;
-      supersededDomRevision = null;
-      snapshot = next;
+      const superseded = next.revision === supersededDomRevision;
+      if (superseded && !retry) return;
+      if (!superseded) {
+        supersededDomRevision = null;
+        snapshot = next;
+      }
       try {
-        publish(currentPage());
+        return publish(next.source.pageUrl, snapshot, superseded, retry);
       } catch {
         // A snapshot that exceeds the projection limit leaves the last readable result in place.
       }
@@ -73,6 +103,7 @@ if (handler && window === top) {
     () => replyingPage === currentPage(),
   );
   globalThis.addToClaudeReadVisible = visible.schedule;
+  globalThis.addToClaudeRetryCapture = (page) => page === currentPage() && visible.retry() === true;
   // The explicit export freezes its own Markdown and turn mapping in a single page read.
   globalThis.addToClaudeStartVisibleExport = (page) => {
     if (page !== currentPage()) return null;
@@ -104,14 +135,17 @@ if (handler && window === top) {
     removeEventListener('message', adopt);
     const port = event.ports[0];
     // The app asks, from this isolated world only, for links to the files it is about to download.
-    globalThis.addToClaudeResolve = (files) =>
+    globalThis.addToClaudeResolve = (pageUrl, files) => {
+      if (pageUrl !== currentPage() || !Array.isArray(files)) return;
       port.postMessage({
         kind: 'resolve',
-        files: (Array.isArray(files) ? files : []).map((file) => ({
+        pageUrl,
+        files: files.slice(0, 200).map((file) => ({
           id: String(file?.id ?? ''),
           messageId: String(file?.messageId ?? ''),
         })),
       });
+    };
     // The last conversation compiled, kept in this world only, so the app can ask for some of its
     // turns. The app names each turn with the hash it was shown; if the page has since changed any of
     // them, or shows another conversation, nothing is projected.

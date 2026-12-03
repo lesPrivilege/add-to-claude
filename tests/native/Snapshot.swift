@@ -99,7 +99,7 @@ import AppKit
         let states: [(String, SourceState)] = [("waiting", .waiting), ("ready", .ready(ready)), ("partial", .ready(partial)),
                                                ("replying", .replying(page: "https://chatgpt.com/")),
                                                ("replying-kept", .ready(ready, replying: true)),
-                                               ("unavailable", .unavailable("The conversation could not be read. Open it again once any reply has finished."))]
+                                               ("unavailable", .unavailable("No readable content yet. Try again shortly.", retryPage: ready.page))]
         for (name, state) in states {
             let bar = HandoffBar()
             bar.isTrusted = { false }

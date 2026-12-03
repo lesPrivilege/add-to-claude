@@ -63,7 +63,45 @@ function words(text) {
   return text.normalize('NFC').replace(/\s+/gu, ' ').trim();
 }
 
-function addRendered(turn, displayed) {
+// Match whole Markdown blocks. Blank lines inside a fence belong to the code.
+function markdownBlocks(markdown) {
+  const blocks = [];
+  let lines = [];
+  let fence = '';
+  const finish = () => {
+    if (lines.length) blocks.push(lines.join('\n'));
+    lines = [];
+  };
+  for (const line of markdown.split('\n')) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/u.exec(line)?.[1] ?? '';
+    if (fence) {
+      lines.push(line);
+      if (marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) {
+        fence = '';
+        finish();
+      }
+    } else if (marker) {
+      finish();
+      lines.push(line);
+      fence = marker;
+    } else if (/`{3,}|~{3,}/u.test(line)) {
+      // A container or indented fence needs Markdown context to find its boundaries.
+      return null;
+    } else if (line.trim()) {
+      lines.push(line);
+    } else {
+      finish();
+    }
+  }
+  finish();
+  return blocks;
+}
+
+const turnReadableCache = new WeakMap();
+
+function readableTurn(turn) {
+  let cached = turnReadableCache.get(turn);
+  if (cached) return cached;
   const readable = turn.markdown
     .replace(/\]\(<?https?:[^\s)]+>?\)/giu, ']')
     .replace(/\[(?:[\d, ]+|\?)\]/gu, '')
@@ -73,12 +111,34 @@ function addRendered(turn, displayed) {
     .replaceAll('&gt;', '>');
   const original = words(readable);
   const sourceLinks = new Set(turn.citations.map(({ url }) => url));
-  const extra = displayed.filter((row) => {
+  // A folded assistant turn contains more than one source message. A block in the turn
+  // is not evidence that it came from the specific message currently displayed.
+  const originalBlocks =
+    (turn.sourceMessageIds?.length ?? 1) === 1 ? markdownBlocks(turn.markdown) : null;
+  const originals = originalBlocks && new Set(originalBlocks);
+  cached = { original, sourceLinks, originals };
+  turnReadableCache.set(turn, cached);
+  return cached;
+}
+
+function addRendered(turn, displayed) {
+  const { original, sourceLinks, originals } = readableTurn(turn);
+  const distinct = displayed.filter((row) => {
     const text = words(row.text);
     return (
       (text && !original.includes(text)) ||
       row.links.some((url) => !sourceLinks.has(url) && !turn.markdown.includes(url))
     );
+  });
+  if (!distinct.length) return turn;
+  const extra = distinct.flatMap((row) => {
+    const blocks = originals ? markdownBlocks(row.markdown) : null;
+    let markdown = row.markdown;
+    if (blocks) {
+      const remainder = blocks.filter((block) => !originals.has(block));
+      if (remainder.length !== blocks.length) markdown = remainder.join('\n\n');
+    }
+    return markdown ? [{ markdown, sourceLocators: row.sourceLocators }] : [];
   });
   if (!extra.length) return turn;
   return {

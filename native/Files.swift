@@ -48,10 +48,10 @@ func safeFileName(_ raw: String, fallback: String = "file") -> String {
 }
 
 /// The first free name in `folder`: `name`, then `name 2`, `name 3`…
-func freePath(in folder: URL, for name: String) -> URL {
+func freePath(in folder: URL, for name: String, reserved: Set<URL> = []) -> URL {
     let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
     var candidate = folder.appendingPathComponent(name), index = 2
-    while FileManager.default.fileExists(atPath: candidate.path) {
+    while reserved.contains(candidate) || FileManager.default.fileExists(atPath: candidate.path) {
         candidate = folder.appendingPathComponent("\(base) \(index)" + (ext.isEmpty ? "" : ".\(ext)"))
         index += 1
     }
@@ -72,6 +72,62 @@ func sha256(of path: URL) -> String? {
     return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
+/// A completed page download or an explicitly chosen local file. Its identity is independent of chat messages.
+struct DownloadedArtifact: Equatable {
+    let id: UUID
+    let name: String
+    let path: URL
+    let sha256: String
+    let source: String?
+    var isLocal = false
+
+    var matchesDisk: Bool { artifactDigest(of: path) == sha256 }
+}
+
+/// Match the conversation model's file limit before reading a local copy on the UI thread.
+func artifactDigest(of fileURL: URL) -> String? {
+    var path = fileURL
+    path.removeAllCachedResourceValues()
+    let limit = 25 * 1024 * 1024
+    let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .ubiquitousItemDownloadingStatusKey]
+    guard path.isFileURL, let values = try? path.resourceValues(forKeys: keys),
+          values.isRegularFile == true, values.isSymbolicLink != true,
+          values.ubiquitousItemDownloadingStatus != .notDownloaded,
+          let size = values.fileSize, (0...limit).contains(size),
+          let file = try? FileHandle(forReadingFrom: path) else { return nil }
+    defer { try? file.close() }
+    var digest = SHA256()
+    var remaining = size
+    do {
+        while remaining > 0, let bytes = try file.read(upToCount: min(remaining, 1024 * 1024)), !bytes.isEmpty {
+            remaining -= bytes.count
+            digest.update(data: bytes)
+        }
+        guard remaining == 0, try file.read(upToCount: 1)?.isEmpty != false else { return nil }
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
+    } catch { return nil }
+}
+
+/// Include selected files in the text without changing conversation evidence or attachment line offsets.
+func includingArtifacts(_ artifacts: [DownloadedArtifact], in markdown: String) -> String {
+    guard !artifacts.isEmpty else { return markdown }
+    let lines = artifacts.map { file in
+        let name = file.name.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "[", with: "\\[").replacingOccurrences(of: "]", with: "\\]")
+            .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+        let source = file.source.map { " · Source: <\($0)>" } ?? ""
+        let path = file.path.path
+        guard path.rangeOfCharacter(from: .newlines) == nil, file.matchesDisk else {
+            return "- \(name) — local file missing or changed\(source)"
+        }
+        let ticks = path.split(whereSeparator: { $0 != "`" }).map(\.count).max() ?? 0
+        let fence = String(repeating: "`", count: ticks + 1)
+        let pathText = ticks == 0 ? "\(fence)\(path)\(fence)" : "\(fence) \(path) \(fence)"
+        return "- \(name) — \(pathText) · sha256 \(file.sha256)\(source)"
+    }
+    return markdown + "\n\n## Selected files\n\n" + lines.joined(separator: "\n") + "\n"
+}
+
 extension SavedFiles {
     static let shared = SavedFiles(file: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
                                        .appendingPathComponent("add-to-claude", isDirectory: true).appendingPathComponent("saved-files.json"),
@@ -89,15 +145,20 @@ struct FileLink {
     var page: String = ""
 }
 
-/// The link for a file among those the page fetched: by file id and message, then by file id, then by
-/// name when the name is unique in the conversation. Only fresh links fetched on this conversation's
-/// page count, since sandbox paths and names repeat across conversations.
-func chooseLink(_ links: [String: FileLink], for file: Attachment, on page: String, nameIsUnique: Bool,
+/// A fresh link fetched on this page for this message and file, or for the same service file ID.
+func chooseLink(_ links: [String: FileLink], for file: Attachment, on page: String,
                 now: Date = Date()) -> FileLink? {
-    let fresh = links.filter { $0.value.page == page && now.timeIntervalSince($0.value.seen) < 240 }
-    if let link = fresh[file.id + "|" + file.messageId] ?? fresh[file.id + "|"] { return link }
-    guard nameIsUnique else { return nil }
-    return fresh.values.filter { $0.name == file.name }.max { $0.seen < $1.seen }
+    func fresh(_ key: String) -> FileLink? {
+        guard let link = links[key], link.page == page, now.timeIntervalSince(link.seen) < 240 else { return nil }
+        return link
+    }
+    if let link = fresh(file.id + "|" + file.messageId) { return link }
+    var serviceID = file.id
+    if let prefix = ["file-service://", "sediment://"].first(where: { serviceID.hasPrefix($0) }) {
+        serviceID.removeFirst(prefix.count)
+    }
+    guard serviceID.range(of: #"^file[-_][A-Za-z0-9_-]{1,200}$"#, options: .regularExpression) != nil else { return nil }
+    return fresh(serviceID + "|" + file.messageId) ?? fresh(serviceID + "|")
 }
 
 /// Downloads files one at a time through the chat's own WebKit session (no credentials are read or
@@ -120,6 +181,7 @@ final class FileFetcher: NSObject, WKDownloadDelegate {
     }
 
     private let web: WKWebView
+    private let reservedPaths: () -> Set<URL>
     private var batches: [Batch] = []
     private var index = 0
     private var outcomes: [String: Outcome] = [:]
@@ -127,7 +189,12 @@ final class FileFetcher: NSObject, WKDownloadDelegate {
     private var active: WKDownload?
     private var attempt = 0
 
-    init(web: WKWebView) { self.web = web }
+    init(web: WKWebView, reservedPaths: @escaping () -> Set<URL> = { [] }) {
+        self.web = web
+        self.reservedPaths = reservedPaths
+    }
+
+    var destination: URL? { current }
 
     func fetch(_ items: [Item], into folder: URL, completion: @escaping ([String: Outcome]) -> Void) {
         batches.append(Batch(items: items, folder: folder, done: completion))
@@ -150,7 +217,7 @@ final class FileFetcher: NSObject, WKDownloadDelegate {
         guard let batch = batches.first else { return }
         guard index < batch.items.count else { return endBatch() }
         let item = batch.items[index]
-        current = freePath(in: batch.folder, for: safeFileName(item.link.name))
+        current = freePath(in: batch.folder, for: safeFileName(item.link.name), reserved: reservedPaths())
         attempt += 1
         let this = attempt
         web.startDownload(using: URLRequest(url: item.link.url)) { [weak self] download in
@@ -173,6 +240,7 @@ final class FileFetcher: NSObject, WKDownloadDelegate {
     private func finish(_ outcome: Outcome) {
         guard let batch = batches.first, index < batch.items.count else { return }
         active = nil
+        current = nil
         outcomes[batch.items[index].key] = outcome
         index += 1
         next()
