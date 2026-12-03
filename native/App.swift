@@ -1,7 +1,6 @@
 import AppKit
 
 /// A borderless floating menu-bar panel with continuous macOS corners and full keyboard focus.
-/// Avoids `.titled` + `isFloatingPanel` so macOS never paints a dimmed glass veil over the header or web view.
 final class ChatPanel: NSPanel {
     var onEscape: () -> Void = {}
     override var canBecomeKey: Bool { true }

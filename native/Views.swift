@@ -78,12 +78,12 @@ final class PanelContainer: NSView {
         layer.cornerCurve = .continuous
         layer.masksToBounds = true
         layer.borderWidth = 0.5
-        layer.borderColor = NSColor.separatorColor.withAlphaComponent(dark ? 0.6 : 0.45).cgColor
+        // The system separator as is (10% black, 12% white in dark): `withAlphaComponent` replaces its alpha.
+        layer.borderColor = NSColor.separatorColor.cgColor
     }
 }
 
-/// Clean macOS-native surface bar that stays crisp and bright in both Light and Dark mode,
-/// without the muddy gray dimming that NSVisualEffectView adds to non-activating menu-bar panels.
+/// The panel's opaque header or footer surface, with an optional hairline on one edge.
 final class SurfaceBar: NSView {
     enum BorderEdge { case none, top, bottom }
     enum Role { case header, footer }
@@ -130,10 +130,20 @@ final class SurfaceBar: NSView {
     }
 }
 
+/// A separator line painted as its own layer's background. Filling `dirtyRect` in `draw(_:)` is wrong here:
+/// views no longer clip to bounds (macOS 14), and AppKit hands this view the whole window as its dirty rect,
+/// so the translucent separator color veiled the entire panel.
 private final class Hairline: NSView {
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.separatorColor.setFill()
-        dirtyRect.fill()
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.backgroundColor = NSColor.separatorColor.cgColor
     }
 }
 
@@ -267,7 +277,7 @@ final class Tag: NSView {
         let stroke: NSColor = switch tone {
         case .positive: NSColor.systemGreen.withAlphaComponent(0.28)
         case .caution: NSColor.systemOrange.withAlphaComponent(0.30)
-        case .neutral: NSColor.separatorColor.withAlphaComponent(0.6)
+        case .neutral: NSColor.tertiaryLabelColor // About as strong as the green and orange strokes.
         }
         fill.setFill()
         path.fill()
