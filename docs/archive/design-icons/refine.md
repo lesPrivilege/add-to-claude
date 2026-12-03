@@ -1,3 +1,5 @@
+> Archived 2026-12-03: R1 + R3 superseded by the quotation mark and caret in [design/icons/README.md](../../design/icons/README.md).
+
 # Icon refinement of D1 Arc Insert (R1–R3)
 
 Status: **adopted** — R1 glyph + R3 app icon, see [Adopted](#adopted-owner-2026-10-16) below. Render: [../../../artifacts/icons/refine-compare.png](../../../artifacts/icons/refine-compare.png). It has four columns (D1, R1, R2, R3). The rows are 16/18/22 pt strips in light and dark beside the ref/ glyphs, a 4× pixel zoom of the 16 pt @1x glyph, the app icon at 256/128/64/32 on light and dark Dock grounds, and the glyph drawn large.
@@ -13,7 +15,7 @@ The concept is the same in all three: a stream arrives from the upper left and l
 
 **App icon.** The plate is deep spruce (#1F5A60 → #0B2328) instead of generic navy, and peach on teal is a complementary pair. The composer outline is pale. The arc fades in from the upper left, so its start fills the upper part of the plate. The peach head is the only warm element, with one soft glow.
 
-## R2 · Line Becomes Text — [`archive/design-icons/r2-line-becomes-text/`](../../archive/design-icons/r2-line-becomes-text/glyph.svg)
+## R2 · Line Becomes Text — [`archive/design-icons/r2-line-becomes-text/`](r2-line-becomes-text/glyph.svg)
 
 **Glyph.** A closed composer. Inside it, one line sweeps down from the upper-left inner corner, levels off as the text line and stops before a caret.
 

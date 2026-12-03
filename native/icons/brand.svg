@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
-  <!-- Menu-bar glyph: inverted Apple Share icon (open tray + downward arrow). Template-ready: black + alpha only. -->
-  <path d="M4.5 14.5v3a2.5 2.5 0 0 0 2.5 2.5h10a2.5 2.5 0 0 0 2.5-2.5v-3" fill="none" stroke="#000" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M12 4v10.5" fill="none" stroke="#000" stroke-width="1.85" stroke-linecap="round"/>
-  <path d="M8 10.75L12 14.75L16 10.75" fill="none" stroke="#000" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Menu-bar glyph: an opening quotation mark set down before a text caret. The conversation is quoted
+       into the composer where you type; nothing is sent. Template-ready: black + alpha only. 24 grid. -->
+  <g transform="rotate(180 10.1 12.0)"><path d="M2.30 8.60a3.3 3.3 0 1 0 6.60 0a3.3 3.3 0 1 0 -6.60 0Z" fill="#000"/><path d="M8.90 8.60C9.03 13.05 7.25 15.86 3.03 17.02C5.67 15.20 6.66 13.71 6.26 11.57Z" fill="#000"/><path d="M10.90 8.60a3.3 3.3 0 1 0 6.60 0a3.3 3.3 0 1 0 -6.60 0Z" fill="#000"/><path d="M17.50 8.60C17.63 13.05 15.85 15.86 11.63 17.02C14.27 15.20 15.26 13.71 14.86 11.57Z" fill="#000"/></g>
+  <path d="M21.2 4.4V19.6" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round"/>
 </svg>

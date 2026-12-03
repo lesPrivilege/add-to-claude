@@ -1,4 +1,4 @@
-> Archived 2026-10-16: superseded by [design/icons/README.md](../../design/icons/README.md) (shipped R1 glyph + R3 app icon).
+> Archived 2026-10-16: superseded by [design/icons/README.md](../../design/icons/README.md) (shipped R1 glyph + R3 app icon). R1 + R3 and their [refinement round](refine.md) were in turn superseded on 2026-12-03.
 
 # WO-02 · Dual-track icon candidates
 
@@ -50,7 +50,7 @@ xcrun swiftc -O scripts/icons/render.swift -o /tmp/icon-render && /tmp/icon-rend
 
 ## The three directions
 
-### D1 · Arc Insert (the owner's lead; superseded on 2026-10-16 by R1 + R3, see [refine.md](../../design/icons/refine.md))
+### D1 · Arc Insert (the owner's lead; superseded on 2026-10-16 by R1 + R3, see [refine.md](refine.md))
 
 **Glyph.** The composer's top-left corner is left open. One trail, thin to thick, sweeps in from the upper left, flattens into the composer's line of text and stops short of a caret.
 
