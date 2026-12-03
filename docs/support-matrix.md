@@ -1,5 +1,19 @@
 # Support matrix
 
+## 0.9.0 prerelease
+
+The owner approved a locally signed technical prerelease for manual installation. Signed-in ChatGPT acceptance and upgrading the installed previous version through Sparkle were not run. The production update feed continues to offer 0.8.1.
+
+| Area                | Evidence                                                                                                                                                                                                                                                                                                                             |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Clean toolchain     | An exported copy of the release source used the `.nvmrc` pin, Node.js 24.19.0, with npm 11.17.0. The official Node archive passed its SHA-256 check. `npm ci` used an empty project-specific cache, the formatting check passed, and the production dependency tree was empty.                                                       |
+| Unit and browser    | 160 unit checks and 30 Chromium checks passed. Playwright installed its pinned Chromium Headless Shell 141.0.7390.37 in a separate cache. The fixtures cover temporary first chats, provisional invalidation, capture during a reply and incomplete paged history.                                                                   |
+| Native              | 140 delivery and scope, 114 WKWebView, 119 AppKit bar, and 82 Accessibility checks passed. The tests exercise Copy Latest without Accessibility, clipboard ownership while projecting, existing-file hand-off, exact draft readback and refusal to replace a foreign symbolic link. Accessibility ran against synthetic app windows. |
+| Independent review  | Reviewed security, functionality and light and dark AppKit renders. Reproduced and rechecked pagination completeness, provisional source replacement, and symbolic-link handling.                                                                                                                                                    |
+| Archive and signing | Build 18, arm64, bundle `io.lesprivilege.add-to-claude`, signed with `add-to-claude Local`. Deep, strict signature verification passed again after extracting the ZIP. The app CDHash was `f84d61418a1e52708efc0c018bc651735ffcd3e8`. Gatekeeper rejected the unnotarized build as expected for this local certificate.              |
+
+The test inputs were synthetic. The controlled attachment-delay run took 15 ms from bypass to confirmed readback and 3,096 ms with the delayed callback. The 5,000-turn synthetic clipboard fixture yielded 416 bytes for Latest exchange and 645,395 bytes for the full hand-off. See the workflows and prior measurements below.
+
 ## Continue while files download (2026-12-03)
 
 **Add with Existing Files** becomes available after an Add starts waiting for attachments. It uses saved copies and retains pending attachments as references. Already requested downloads can finish separately. Their callbacks cannot write to the draft a second time or take over the Add status.

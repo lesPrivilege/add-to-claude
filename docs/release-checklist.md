@@ -24,6 +24,8 @@ The [visible capture and flexible hand-off run](support-matrix.md#visible-captur
 
 In the live file-wait check, start an Add with a pending attachment and use **Add with Existing Files** from the status row. Verify the chosen draft receives the text once with the pending attachment recorded as a reference. Let the download finish and check that the earlier draft stays as written. Repeat while changing the source or target during the wait and check that Add stops before writing.
 
+For 0.9.0 the owner approved a manual technical prerelease with the signed-in ChatGPT and installed Sparkle upgrade gates recorded as not run. Do not advance the production update feed for this release. The [0.9.0 evidence](support-matrix.md#090-prerelease) records the completed local checks separately.
+
 ## On the owner's Mac
 
 Use throwaway conversations. Mark each line PASS, FAIL, BLOCKED or NOT RUN. Items with no owner result for 0.6.0 are marked ◦.
