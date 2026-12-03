@@ -48,6 +48,11 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     private var popups: [NSWindow] = []
     private(set) var panelOpen = false
     private var source = SourceState.waiting
+    /// Session-only in-memory LRU of the last 24 prepared conversations, so switching back to an earlier
+    /// chat or waking after WebKit suspends the page never loses capture. Never written to disk.
+    private var rememberedPrepared: [String: Prepared] = [:]
+    private var rememberedOrder: [String] = []
+    private var processTerminated = false
     /// The preparation the bar shows, kept while a reply streams in the same conversation.
     var prepared: Prepared? { source.prepared }
     private var fileLinks: [String: [String: FileLink]] = [:]
@@ -85,7 +90,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         web.allowsBackForwardNavigationGestures = true
         // Before the page paints (a reload, a page whose tiles were dropped while hidden) the view shows
         // this, not white, in either appearance.
-        web.underPageBackgroundColor = .windowBackgroundColor
+        web.underPageBackgroundColor = .textBackgroundColor
         urlObservation = web.observe(\.url, options: [.new]) { [weak self] view, _ in
             DispatchQueue.main.async { self?.pageMoved(to: view.url) }
         }
@@ -120,7 +125,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         web.widthAnchor.constraint(greaterThanOrEqualToConstant: 360).isActive = true
         web.heightAnchor.constraint(greaterThanOrEqualToConstant: 360).isActive = true
         preferredContentSize = NSSize(width: 480, height: 760)
-        view = column
+        view = PanelContainer(content: column)
         start(web)
     }
 
@@ -128,16 +133,19 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     private func header() -> NSView {
         let reload = iconButton("refresh", "Reload page", #selector(ChatController.reload), self)
         let browser = iconButton("external", "Open in your browser", #selector(openInBrowser), self)
-        let screenshot = iconButton("preview", "Export Visible Chat…", #selector(exportVisibleChat), self)
-        screenshot.image = NSImage(systemSymbolName: "camera", accessibilityDescription: nil) ?? screenshot.image
+        let screenshot = iconButton("camera", "Export Visible Chat…", #selector(exportVisibleChat), self)
         let settings = iconButton("settings", "Settings", #selector(showSettings), self)
-        let row = NSStackView(views: [back, reload, browser, screenshot, downloadsButton, NSView(), updateButton, pin, settings])
+        let divider = toolbarDivider()
+        let row = NSStackView(views: [back, reload, browser, divider, screenshot, downloadsButton, NSView(), updateButton, pin, settings])
+        row.alignment = .centerY
         row.spacing = 2
+        row.setCustomSpacing(6, after: browser)
+        row.setCustomSpacing(6, after: divider)
         row.setCustomSpacing(6, after: updateButton)
-        row.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
-        row.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        row.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        row.heightAnchor.constraint(equalToConstant: 36).isActive = true
         preferencesChanged()
-        return row
+        return SurfaceBar(role: .header, border: .bottom, content: row)
     }
 
     @objc func goBack() { web.goBack() }
@@ -251,6 +259,9 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         downloadsPopover?.close()
         downloadedArtifacts.removeAll()
         includedDownloads.removeAll()
+        rememberedPrepared.removeAll()
+        rememberedOrder.removeAll()
+        processTerminated = false
         for key in Array(pageDownloads.keys) { pageDownloads[key]?.availableForSelection = false }
         let store = WKWebsiteDataStore.default()
         store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) { [weak self] in
@@ -289,6 +300,15 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             HandoffTrace.event("source=\(name) after=\(Int(Date().timeIntervalSince(sourceSince)))s")
             sourceSince = Date()
         }
+        if let ready = state.prepared {
+            rememberedPrepared[ready.page] = ready
+            rememberedOrder.removeAll { $0 == ready.page }
+            rememberedOrder.append(ready.page)
+            while rememberedOrder.count > 24 {
+                let oldest = rememberedOrder.removeFirst()
+                rememberedPrepared.removeValue(forKey: oldest)
+            }
+        }
         source = state
         bar.show(state)
     }
@@ -308,7 +328,11 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     private func pageMoved(to url: URL?) {
         let page = pageKey(url)
         if page != prepared?.page { downloadsPopover?.close() }
-        set(source.moved(to: page))
+        var next = source.moved(to: page)
+        if case .waiting = next, let page, let cached = rememberedPrepared[page] {
+            next = .ready(cached)
+        }
+        set(next)
         let abandoned = waiters.filter { $0.page != page }
         waiters.removeAll { $0.page != page }
         for waiter in abandoned { requested.removeValue(forKey: waiter.page) }
@@ -540,12 +564,19 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         HandoffTrace.event("web-content-process-terminated")
         guard webView === web else { return }
-        set(.unavailable("The page stopped. Use Reload to reopen it."))
+        processTerminated = true
+        set(.unavailable("The page stopped. Reopen or Reload to restore it."))
     }
 
     /// The panel is about to show.
     func willShow() {
         bar.willShow()
+        if processTerminated {
+            processTerminated = false
+            HandoffTrace.event("auto-reload-after-terminate")
+            web.reload()
+            return
+        }
         web.evaluateJavaScript("addToClaudeReadVisible?.()", in: nil, in: .defaultClient) { _ in }
     }
 

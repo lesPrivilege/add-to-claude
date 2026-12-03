@@ -378,6 +378,7 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
   const observer = new MutationObserver((changes) => {
     let relevant = false;
     let page;
+    const seenWrappers = new Set();
     for (const change of changes) {
       const element =
         change.target.nodeType === Node.ELEMENT_NODE ? change.target : change.target.parentElement;
@@ -402,20 +403,29 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
               if (child.closest('main, [role="main"]')) bindRow(child, page);
           }
         }
-      } else if (
-        element?.matches(`[data-message-author-role], ${streamingSelector}`) ||
-        element?.closest('main, [role="main"]') ||
-        previousRows.some((old) => element?.contains(old))
-      ) {
-        // Changes on a wrapper can hide its descendant rows or toggle the app's stop control.
-        for (const old of previousRows) if (element.contains(old)) cache.delete(old);
+      } else if (element && !seenWrappers.has(element)) {
+        seenWrappers.add(element);
+        const attr = change.attributeName;
+        // High-frequency style/class tweaks on outer scroll/layout wrappers during streaming should
+        // not wipe cached rows unless the wrapper actually hides them or carries the stop control.
+        const isStyleOrClass = attr === 'class' || attr === 'style';
+        const wrapsRows = previousRows.some((old) => element.contains(old));
         if (
-          change.attributeName !== 'class' ||
-          element.matches(streamingSelector) ||
-          previousRows.some((old) => element.contains(old)) ||
-          element.querySelector(streamingSelector)
-        )
-          relevant = true;
+          element.matches(`[data-message-author-role], ${streamingSelector}`) ||
+          element.closest('main, [role="main"]') ||
+          wrapsRows
+        ) {
+          if (wrapsRows && (!isStyleOrClass || hidden(element))) {
+            for (const old of previousRows) if (element.contains(old)) cache.delete(old);
+          }
+          if (
+            !isStyleOrClass ||
+            element.matches(streamingSelector) ||
+            (wrapsRows && hidden(element)) ||
+            element.querySelector(streamingSelector)
+          )
+            relevant = true;
+        }
       }
     }
     if (relevant) schedule();

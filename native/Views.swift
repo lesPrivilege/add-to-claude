@@ -1,9 +1,44 @@
 import AppKit
 
-/// Each icon is read from disk once; every caller gets its own copy to size or tint.
+/// Each icon is read once; UI chrome uses macOS native SF Symbols for uniform optical weight,
+/// while the custom brand mark keeps its SVG.
 private var glyphs: [String: NSImage] = [:]
 
+private let sfSymbols: [String: String] = [
+    "back": "chevron.left",
+    "refresh": "arrow.clockwise",
+    "external": "arrow.up.right.square",
+    "camera": "camera",
+    "download": "arrow.down.circle",
+    "pin": "pin",
+    "pinned": "pin.fill",
+    "settings": "gearshape",
+    "preview": "eye",
+    "copy": "doc.on.doc",
+    "save": "square.and.arrow.down",
+    "attach": "paperclip",
+    "chat": "bubble.left.and.bubble.right",
+    "done": "checkmark.circle.fill",
+    "unverified": "exclamationmark.triangle.fill",
+    "info": "info.circle",
+    "error": "xmark.circle.fill",
+    "waiting": "clock",
+    "lock": "lock.fill",
+    "close": "xmark",
+    "folder": "folder",
+    "scope-new": "sparkles",
+    "scope-all": "square.stack.3d.up",
+    "scope-choose": "checklist",
+]
+
 func glyph(_ name: String, size: CGFloat = 16) -> NSImage? {
+    if let symbol = sfSymbols[name] {
+        let config = NSImage.SymbolConfiguration(pointSize: max(10, size * 0.82), weight: .medium)
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) {
+            image.isTemplate = true
+            return image
+        }
+    }
     let image: NSImage
     if let cached = glyphs[name] { image = cached } else {
         guard let url = Bundle.main.url(forResource: name, withExtension: "svg", subdirectory: "icons"),
@@ -17,6 +52,101 @@ func glyph(_ name: String, size: CGFloat = 16) -> NSImage? {
     return copy
 }
 
+/// Continuous-corner rounded container for the borderless menu-bar panel with crisp hairline rim.
+final class PanelContainer: NSView {
+    init(content: NSView) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor),
+            content.topAnchor.constraint(equalTo: topAnchor),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        layer.backgroundColor = (dark ? NSColor(srgbRed: 0.118, green: 0.118, blue: 0.125, alpha: 1) : NSColor.white).cgColor
+        layer.cornerRadius = 14
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = true
+        layer.borderWidth = 0.5
+        layer.borderColor = NSColor.separatorColor.withAlphaComponent(dark ? 0.6 : 0.45).cgColor
+    }
+}
+
+/// Clean macOS-native surface bar that stays crisp and bright in both Light and Dark mode,
+/// without the muddy gray dimming that NSVisualEffectView adds to non-activating menu-bar panels.
+final class SurfaceBar: NSView {
+    enum BorderEdge { case none, top, bottom }
+    enum Role { case header, footer }
+
+    private let role: Role
+
+    init(role: Role, border: BorderEdge = .none, content: NSView) {
+        self.role = role
+        super.init(frame: .zero)
+        wantsLayer = true
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor),
+            content.topAnchor.constraint(equalTo: topAnchor),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        if border != .none {
+            let line = Hairline()
+            line.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(line)
+            NSLayoutConstraint.activate([
+                line.leadingAnchor.constraint(equalTo: leadingAnchor),
+                line.trailingAnchor.constraint(equalTo: trailingAnchor),
+                line.heightAnchor.constraint(equalToConstant: 0.5),
+                border == .top ? line.topAnchor.constraint(equalTo: topAnchor) : line.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let color: NSColor = switch (role, dark) {
+        case (.header, false): NSColor(srgbRed: 0.985, green: 0.985, blue: 0.988, alpha: 1)
+        case (.footer, false): NSColor(srgbRed: 0.978, green: 0.978, blue: 0.982, alpha: 1)
+        case (.header, true):  NSColor(srgbRed: 0.135, green: 0.135, blue: 0.142, alpha: 1)
+        case (.footer, true):  NSColor(srgbRed: 0.125, green: 0.125, blue: 0.132, alpha: 1)
+        }
+        layer?.backgroundColor = color.cgColor
+    }
+}
+
+private final class Hairline: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.separatorColor.setFill()
+        dirtyRect.fill()
+    }
+}
+
+/// Subtle vertical separator between toolbar icon groups.
+func toolbarDivider() -> NSView {
+    let view = Hairline()
+    view.translatesAutoresizingMaskIntoConstraints = false
+    view.widthAnchor.constraint(equalToConstant: 1).isActive = true
+    view.heightAnchor.constraint(equalToConstant: 14).isActive = true
+    view.alphaValue = 0.55
+    return view
+}
+
 func label(_ text: String = "", size: CGFloat = 12, weight: NSFont.Weight = .regular,
                    color: NSColor = .labelColor) -> NSTextField {
     let field = NSTextField(labelWithString: text)
@@ -28,14 +158,14 @@ func label(_ text: String = "", size: CGFloat = 12, weight: NSFont.Weight = .reg
 }
 
 func iconButton(_ name: String, _ title: String, _ action: Selector, _ target: AnyObject) -> NSButton {
-    let button = NSButton(image: glyph(name) ?? NSImage(), target: target, action: action)
+    let button = NSButton(image: glyph(name, size: 15) ?? NSImage(), target: target, action: action)
     button.bezelStyle = .accessoryBarAction
     button.isBordered = true
     button.showsBorderOnlyWhileMouseInside = true
     button.toolTip = title
     button.setAccessibilityLabel(title)
     button.widthAnchor.constraint(equalToConstant: 28).isActive = true
-    button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+    button.heightAnchor.constraint(equalToConstant: 26).isActive = true
     return button
 }
 
@@ -81,20 +211,21 @@ final class Notice: NSView {
     }
 }
 
-/// Glyph plus one word; a dashed outline means the state is not fully in effect.
+/// Semantic capsule badge for verification state (Verified / Partial / Unverified).
 final class Tag: NSView {
+    enum Tone { case positive, caution, neutral }
     private let image = NSImageView()
-    private let text = label(size: 11, color: .secondaryLabelColor)
+    private let text = label(size: 10.5, weight: .medium, color: .secondaryLabelColor)
     var dashed = false { didSet { needsDisplay = true } }
+    private var tone = Tone.neutral { didSet { applyTone(); needsDisplay = true } }
 
     init() {
         super.init(frame: .zero)
-        image.contentTintColor = .secondaryLabelColor
         text.setContentHuggingPriority(.required, for: .horizontal)
         text.setContentCompressionResistancePriority(.required, for: .horizontal)
         let row = NSStackView(views: [image, text])
-        row.spacing = 3
-        row.edgeInsets = NSEdgeInsets(top: 1, left: 4, bottom: 1, right: 6)
+        row.spacing = 3.5
+        row.edgeInsets = NSEdgeInsets(top: 1.5, left: 6, bottom: 1.5, right: 7)
         row.translatesAutoresizingMaskIntoConstraints = false
         setContentHuggingPriority(.required, for: .horizontal)
         addSubview(row)
@@ -102,21 +233,46 @@ final class Tag: NSView {
             row.leadingAnchor.constraint(equalTo: leadingAnchor), row.trailingAnchor.constraint(equalTo: trailingAnchor),
             row.topAnchor.constraint(equalTo: topAnchor), row.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+        applyTone()
     }
     required init?(coder: NSCoder) { fatalError() }
 
     func show(_ word: String, glyph name: String, dashed: Bool, help: String? = nil) {
         text.stringValue = word
-        image.image = glyph(name, size: 12)
+        image.image = glyph(name, size: 11)
         self.dashed = dashed
+        self.tone = !dashed ? .positive : (word == "Partial" ? .caution : .neutral)
         toolTip = help
         setAccessibilityLabel(word)
     }
 
+    private func applyTone() {
+        let fg: NSColor = switch tone {
+        case .positive: .systemGreen
+        case .caution: .systemOrange
+        case .neutral: .secondaryLabelColor
+        }
+        image.contentTintColor = fg
+        text.textColor = fg
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
-        if dashed { path.setLineDash([3, 2], count: 2, phase: 0) }
-        NSColor.tertiaryLabelColor.setStroke()
+        let radius = bounds.height / 2
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+        let fill: NSColor = switch tone {
+        case .positive: NSColor.systemGreen.withAlphaComponent(0.11)
+        case .caution: NSColor.systemOrange.withAlphaComponent(0.11)
+        case .neutral: NSColor.quaternaryLabelColor.withAlphaComponent(0.14)
+        }
+        let stroke: NSColor = switch tone {
+        case .positive: NSColor.systemGreen.withAlphaComponent(0.28)
+        case .caution: NSColor.systemOrange.withAlphaComponent(0.30)
+        case .neutral: NSColor.separatorColor.withAlphaComponent(0.6)
+        }
+        fill.setFill()
+        path.fill()
+        stroke.setStroke()
+        path.lineWidth = 0.75
         path.stroke()
     }
 }

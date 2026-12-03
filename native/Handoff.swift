@@ -52,7 +52,7 @@ final class HandoffBar: NSViewController {
     private var operation = UUID()
     private(set) var panelOpen = false
 
-    private let sourceTitle = label(size: 12, weight: .semibold)
+    private let sourceTitle = label(size: 13, weight: .semibold)
     private let sourceDetail = label(size: 11, color: .secondaryLabelColor)
     private let tag = Tag()
     private lazy var retry = NSButton(title: "Retry Capture", target: self, action: #selector(retrySource))
@@ -85,22 +85,25 @@ final class HandoffBar: NSViewController {
     private var statusIsAccessHint = false
 
     override func loadView() {
-        let chatIcon = NSImageView(image: glyph("chat") ?? NSImage())
-        for icon in [chatIcon, statusGlyph] { icon.contentTintColor = .secondaryLabelColor }
+        let chatIcon = NSImageView(image: glyph("chat", size: 15) ?? NSImage())
+        chatIcon.contentTintColor = .tertiaryLabelColor
+        statusGlyph.contentTintColor = .secondaryLabelColor
 
         let facts = NSStackView(views: [sourceDetail, tag, NSView()])
+        facts.alignment = .centerY
         facts.spacing = 6
         let text = NSStackView(views: [sourceTitle, facts])
         text.orientation = .vertical
         text.alignment = .leading
-        text.spacing = 2
+        text.spacing = 3
         retry.bezelStyle = .rounded
         retry.controlSize = .small
         retry.toolTip = "Read the conversation on this page again"
         retry.setContentCompressionResistancePriority(.required, for: .horizontal)
         let sourceRow = NSStackView(views: [chatIcon, text, NSView(), retry, filesButton, preview, copy, save])
+        sourceRow.alignment = .centerY
         sourceRow.spacing = 2
-        sourceRow.setCustomSpacing(8, after: chatIcon)
+        sourceRow.setCustomSpacing(9, after: chatIcon)
 
         picker.setAccessibilityLabel("Composer window")
         picker.target = self
@@ -144,31 +147,29 @@ final class HandoffBar: NSViewController {
         statusText.setContentHuggingPriority(.defaultLow, for: .horizontal)
         statusText.preferredMaxLayoutWidth = 250 // Wraps beside a question's buttons; the row widens it when there are none.
         statusRow.setViews([statusGlyph, statusText, statusActions], in: .leading)
+        statusRow.alignment = .centerY
         statusRow.spacing = 6
         // The scope line and the status share one block that keeps its height when empty: the web view
         // above never changes height (and ChatGPT never scrolls or reflows) because the bar said something.
-        // Both shown, each takes a line; the status alone takes two (`fitNotes`).
-        scopeRow.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        // 38pt fits both a 16pt scope line and a 16pt status line (or two lines of status alone) without clipping.
+        scopeRow.heightAnchor.constraint(equalToConstant: 16).isActive = true
         let notes = NSStackView(views: [scopeRow, statusRow])
         notes.orientation = .vertical
         notes.alignment = .leading
-        notes.spacing = 2
+        notes.spacing = 3
         notes.heightAnchor.constraint(equalToConstant: 38).isActive = true
         for row in [scopeRow, statusRow] { row.widthAnchor.constraint(equalTo: notes.widthAnchor).isActive = true }
 
-        let separator = NSBox()
-        separator.boxType = .separator
-        let column = NSStackView(views: [separator, sourceRow, targetRow, access, notes])
+        let column = NSStackView(views: [sourceRow, targetRow, access, notes])
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = 8
-        column.setCustomSpacing(4, after: targetRow)
-        column.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 10, right: 12)
-        separator.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        column.setCustomSpacing(5, after: targetRow)
+        column.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 8, right: 14)
         for row in [sourceRow, targetRow, access, notes] {
-            row.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -24).isActive = true
+            row.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -28).isActive = true
         }
-        view = column
+        view = SurfaceBar(role: .footer, border: .top, content: column)
         // The system announces Accessibility list changes; pick up a new grant without a restart.
         DistributedNotificationCenter.default().addObserver(forName: NSNotification.Name("com.apple.accessibility.api"),
                                                             object: nil, queue: .main) { [weak self] _ in
@@ -638,7 +639,13 @@ final class HandoffBar: NSViewController {
         statusIsBoxHint = false
         statusText.stringValue = text
         statusText.toolTip = text
-        statusGlyph.image = name.flatMap { glyph($0, size: 14) }
+        statusGlyph.image = name.flatMap { glyph($0, size: 13) }
+        statusGlyph.contentTintColor = switch name {
+        case "done": .systemGreen
+        case "unverified": .systemOrange
+        case "error": .systemRed
+        default: .secondaryLabelColor
+        }
         statusGlyph.isHidden = name == nil
         statusActions.setViews(actions.map { title, run in
             let button = ClosureButton(title: title, run: run)

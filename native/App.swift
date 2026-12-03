@@ -1,9 +1,11 @@
 import AppKit
 
-/// A panel that can take keyboard focus for the chat without being a document window.
+/// A borderless floating menu-bar panel with continuous macOS corners and full keyboard focus.
+/// Avoids `.titled` + `isFloatingPanel` so macOS never paints a dimmed glass veil over the header or web view.
 final class ChatPanel: NSPanel {
     var onEscape: () -> Void = {}
     override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
     override func cancelOperation(_ sender: Any?) { onEscape() }
     /// ⌘W on the panel hides it, like Escape; it never closes.
     override func performClose(_ sender: Any?) { onEscape() }
@@ -26,15 +28,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSApp.mainMenu = mainMenu()
         settings.updates = updates
         panel = ChatPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 760),
-                          styleMask: [.titled, .resizable, .nonactivatingPanel, .fullSizeContentView],
+                          styleMask: [.borderless, .resizable],
                           backing: .buffered, defer: false)
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
-        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-            panel.standardWindowButton(button)?.isHidden = true
-        }
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
         panel.isMovable = false // It belongs under the menu-bar icon.
-        panel.isFloatingPanel = true
+        panel.isFloatingPanel = false
+        panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.onEscape = { [weak self] in self?.hide() }
         panel.hidesOnDeactivate = false

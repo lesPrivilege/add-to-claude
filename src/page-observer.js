@@ -31,30 +31,41 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
   let lastLocation = location.href;
   const readers = new Set();
   // The live site loads a long conversation a page at a time as the user scrolls up. Keep every page
-  // this document has loaded for one conversation, so scrolling to the top completes it.
+  // this document has loaded per conversation (LRU up to 24), so switching chats and coming back
+  // never discards earlier pages that the user already scrolled to load.
   // Older pages come from `/conversations/<id>/messages?before=…` with messages and page_info only;
   // they join the conversation already loaded from `/conversations/<id>` and keep that URL as evidence.
-  let pages = { id: null, messages: new Map(), complete: false, tail: null, url: null };
+  const pageStores = new Map();
+  let lastPageId = null;
   const mergePage = (value, selectedId, url) => {
     if (!value || typeof value !== 'object' || !Array.isArray(value.messages)) return value;
     const id = value.conversation_id ?? value.id;
-    if (id === undefined && (pages.id !== selectedId || !pages.tail)) return value;
-    if (id !== undefined && pages.id !== id)
-      pages = { id, messages: new Map(), complete: false, tail: null, url: null };
-    if (id !== undefined && (!pages.tail || value.page_info?.has_next_page !== true)) {
-      pages.tail = value;
-      pages.url = url;
+    const targetId = id ?? selectedId ?? lastPageId;
+    if (!targetId) return value;
+    let entry = pageStores.get(targetId);
+    if (id === undefined && !entry?.tail) return value;
+    if (!entry) {
+      entry = { id: targetId, messages: new Map(), complete: false, tail: null, url: null };
+    } else {
+      pageStores.delete(targetId);
+    }
+    pageStores.set(targetId, entry);
+    lastPageId = targetId;
+    while (pageStores.size > 24) pageStores.delete(pageStores.keys().next().value);
+    if (id !== undefined && (!entry.tail || value.page_info?.has_next_page !== true)) {
+      entry.tail = value;
+      entry.url = url;
     }
     for (const message of value.messages)
-      if (message && typeof message.id === 'string') pages.messages.set(message.id, message);
-    if (value.page_info?.has_previous_page === false) pages.complete = true;
-    const messages = [...pages.messages.values()].sort(
+      if (message && typeof message.id === 'string') entry.messages.set(message.id, message);
+    if (value.page_info?.has_previous_page === false) entry.complete = true;
+    const messages = [...entry.messages.values()].sort(
       (a, b) => (a.create_time ?? 0) - (b.create_time ?? 0),
     );
     return {
-      ...pages.tail,
+      ...entry.tail,
       messages,
-      page_info: { ...pages.tail.page_info, has_previous_page: !pages.complete },
+      page_info: { ...entry.tail.page_info, has_previous_page: !entry.complete },
     };
   };
   const encoder = new TextEncoder();
@@ -199,7 +210,7 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
     let total = 0;
     for (const entry of recent.values()) total += entry.bytes;
     for (const [id, entry] of recent) {
-      if (recent.size <= 8 && total <= 3 * maxBytes) break;
+      if (recent.size <= 24 && total <= 3 * maxBytes) break;
       recent.delete(id);
       total -= entry.bytes;
     }
@@ -587,13 +598,18 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
       active.request = request;
       active.responseURL = requested.href;
       const response = await responsePromise;
-      if (active.version !== generation) return;
+      if (!response || active.version !== generation) {
+        void response?.body?.cancel().catch(() => {});
+        return;
+      }
       if (
         response.status !== 200 ||
         response.url !== requested.href ||
         !/^text\/event-stream(?:;|$)/iu.test(response.headers.get('content-type') ?? '')
-      )
+      ) {
+        void response.body?.cancel().catch(() => {});
         throw new Error('not a stream');
+      }
       stream = createChatGPTStream({ expectedConversationId: request.conversation_id });
       const decoder = createEventStreamDecoder({
         onEvent: (event) => {
@@ -715,9 +731,6 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
         .catch(() => {});
     if (!selected || !requested) return promise;
     if (readRequest) {
-      // Register the clone before the website can consume its original response.
-      const observed = promise.then((response) => response.clone());
-      void observed.catch(() => {});
       const base = cached;
       invalidate(true, true);
       // One transition keeps the previous capture usable while its next reply is streaming.
@@ -732,6 +745,18 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
         renewals: 0,
       };
       job = active;
+      // Only clone when the response is a live 200 SSE stream for this active generation, so
+      // non-stream or invalidated responses never leave an unconsumed tee buffer in WebKit.
+      const observed = promise.then((response) => {
+        if (
+          active.version !== generation ||
+          response.status !== 200 ||
+          !/^text\/event-stream(?:;|$)/iu.test(response.headers.get('content-type') ?? '')
+        )
+          return null;
+        return response.clone();
+      });
+      void observed.catch(() => {});
       void captureStream(observed, readRequest(active.version), selected, requested, active);
       return promise;
     }
@@ -807,7 +832,7 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
               id: selected.id,
               body,
               method: 'GET',
-              responseUrl: pages.id === selected.id && pages.url ? pages.url : response.url,
+              responseUrl: pageStores.get(selected.id)?.url ?? response.url,
               capturedAt: new Date().toISOString(),
             });
         } catch {
