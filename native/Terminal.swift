@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CryptoKit
+import Darwin
 
 // Terminal windows as destinations. A terminal may be showing a shell rather than an agent, so it never
 // receives the conversation itself: Add writes the text to a hand-off file, puts one line naming that
@@ -107,121 +108,58 @@ final class HandoffFiles {
 
     /// Whether the file at `path` is still the one Add wrote there.
     private func isOurs(_ path: String) -> Bool {
-        guard let record = written[path], let recorded = record.split(separator: " ").last else { return false }
+        guard entryMode(at: path) == S_IFREG, let record = written[path],
+              let recorded = record.split(separator: " ").last else { return false }
         return hash(URL(fileURLWithPath: path)) == String(recorded)
     }
 
-    /// Adds a compact `<!-- turn-index ... -->` comment before the first `## Turn` heading for larger
-    /// hand-off files (at least 4 turns or 120 lines), giving local agents exact 1-based line ranges
-    /// so they can jump-read specific turns without loading the whole file into context.
-    static func withTurnIndex(_ markdown: String) -> String {
-        let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        var turnStarts: [(index: Int, heading: String)] = []
-        var filesStart: Int?
-        var inFence = false
-        var fenceChar: Character = "`"
-        var fenceLen = 0
-        for (i, line) in lines.enumerated() {
-            let trimmed = line.drop(while: { $0 == " " })
-            if trimmed.count >= 3 && (trimmed.first == "`" || trimmed.first == "~") {
-                let ch = trimmed.first!
-                let run = trimmed.prefix(while: { $0 == ch }).count
-                if !inFence {
-                    inFence = true
-                    fenceChar = ch
-                    fenceLen = run
-                } else if ch == fenceChar && run >= fenceLen && trimmed.dropFirst(run).allSatisfy({ $0 == " " }) {
-                    inFence = false
-                }
-            }
-            guard !inFence else { continue }
-            if line.hasPrefix("## Turn ") {
-                turnStarts.append((i, String(line.dropFirst(3))))
-            } else if !turnStarts.isEmpty && (line == "## Files" || line == "## Selected files") && filesStart == nil {
-                filesStart = i
-            }
-        }
-        guard !turnStarts.isEmpty, turnStarts.count >= 4 || lines.count >= 120 else { return markdown }
-        let insertAt = turnStarts[0].index
-        let addedLines = turnStarts.count + 3 // "<!-- turn-index", N entries, "-->", blank line
-        var entries: [String] = ["<!-- turn-index"]
-        for (idx, start) in turnStarts.enumerated() {
-            let nextStart = idx + 1 < turnStarts.count ? turnStarts[idx + 1].index : (filesStart ?? lines.count)
-            var end = nextStart - 1
-            while end > start.index && lines[end].isEmpty { end -= 1 }
-            let previewSlice = start.index < end ? Array(lines[(start.index + 1)...min(end, lines.count - 1)]) : []
-            let preview = previewSlice.first { line in
-                let t = line.trimmingCharacters(in: .whitespaces)
-                return !t.isEmpty && !t.hasPrefix("<!--") && !t.hasPrefix("_Content:")
-            }.map { raw -> String in
-                let collapsed = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-                    .replacingOccurrences(of: "--", with: "- -")
-                return collapsed.count > 72 ? String(collapsed.prefix(71)) + "…" : collapsed
-            } ?? ""
-            let lineRange = "L\(start.index + 1 + addedLines)-L\(end + 1 + addedLines)"
-            let safeHeading = start.heading.replacingOccurrences(of: "--", with: "- -")
-            entries.append(preview.isEmpty ? "\(lineRange) | \(safeHeading)" : "\(lineRange) | \(safeHeading) | \(preview)")
-        }
-        entries.append("-->")
-        entries.append("")
-        var out = lines
-        out.insert(contentsOf: entries, at: insertAt)
-        return out.joined(separator: "\n")
+    private func entryMode(at path: String) -> mode_t? {
+        var info = stat()
+        return lstat(path, &info) == 0 ? info.st_mode & S_IFMT : nil
     }
 
-    /// Writes the hand-off file `name` in the conversation's folder and returns its path.
-    /// When `replace` is true, replaces an unmodified file Add previously wrote at `name`.
-    /// When `replace` is false, reuses an identical file Add wrote, or picks the next free `-2`, `-3`…
-    /// suffix so earlier incremental hand-offs stay intact. A path a one-line mention cannot carry is
-    /// refused before anything is written, and a foreign or edited file is never overwritten.
-    func write(_ markdown: String, title: String, name: String, replace: Bool = true) -> Result<URL, HandoffFileError> {
-        let indexed = Self.withTurnIndex(markdown)
-        guard indexed.utf8.count <= maximumMarkdownBytes else { return .failure(.tooLarge) }
-        let data = Data(indexed.utf8)
+    /// Reuse identical bytes or pick a new numbered name, preserving earlier hand-offs.
+    func write(_ markdown: String, title: String, name: String) -> Result<URL, HandoffFileError> {
+        guard markdown.utf8.count <= maximumMarkdownBytes else { return .failure(.tooLarge) }
+        let data = Data(markdown.utf8)
         let contentHash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let directory = folder(title)
-        let initial = directory.appendingPathComponent(name)
-        guard handoffMention(initial.path) != nil else { return .failure(.unsafePath) }
-
-        let targetPath: URL
-        if replace {
-            if FileManager.default.fileExists(atPath: initial.path) && !isOurs(initial.path) {
-                return .failure(.taken(initial))
-            }
-            targetPath = initial
-        } else {
-            let suffix = ".add-to-claude.md"
-            let stem = name.hasSuffix(suffix) ? String(name.dropLast(suffix.count)) : (name as NSString).deletingPathExtension
-            let ext = name.hasSuffix(suffix) ? suffix : {
-                let raw = (name as NSString).pathExtension
-                return raw.isEmpty ? "" : "." + raw
-            }()
-            var chosen: URL?
-            for index in 1...500 {
-                let candidateName = index == 1 ? name : "\(stem)-\(index)\(ext)"
-                let candidate = directory.appendingPathComponent(candidateName)
-                guard handoffMention(candidate.path) != nil else { return .failure(.unsafePath) }
-                if !FileManager.default.fileExists(atPath: candidate.path) {
-                    chosen = candidate
-                    break
-                }
-                guard isOurs(candidate.path) else { return .failure(.taken(candidate)) }
-                if hash(candidate) == contentHash {
-                    written[candidate.path] = "\(now().timeIntervalSince1970) \(contentHash)"
-                    return .success(candidate)
-                }
-            }
-            guard let chosen else { return .failure(.notWritable) }
-            targetPath = chosen
+        let suffix = ".add-to-claude.md"
+        guard name.range(of: #"^handoff-[a-z0-9-]+\.add-to-claude\.md$"#, options: .regularExpression) != nil else {
+            return .failure(.unsafePath)
         }
-
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: targetPath, options: .atomic)
-        } catch { return .failure(.notWritable) }
-        guard let sha = hash(targetPath) else { return .failure(.notWritable) }
-        written[targetPath.path] = "\(now().timeIntervalSince1970) \(sha)"
-        return .success(targetPath)
+        let stem = name.dropLast(suffix.count)
+        var records = written
+        let time = now().timeIntervalSince1970
+        for index in 1...500 {
+            let candidate = directory.appendingPathComponent(index == 1 ? name : "\(stem)-\(index)\(suffix)")
+            guard handoffMention(candidate.path) != nil else { return .failure(.unsafePath) }
+            if let mode = entryMode(at: candidate.path) {
+                guard mode == S_IFREG, let digest = records[candidate.path]?.split(separator: " ").last,
+                      hash(candidate) == String(digest) else { return .failure(.taken(candidate)) }
+                guard digest == contentHash else { continue }
+            } else {
+                do {
+                    let manager = FileManager.default
+                    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+                    let staging = directory.appendingPathComponent(".add-to-claude-\(UUID().uuidString)", isDirectory: true)
+                    try manager.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                    defer { try? manager.removeItem(at: staging) }
+                    let pending = staging.appendingPathComponent("handoff.md")
+                    try data.write(to: pending)
+                    try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: pending.path)
+                    // Publish atomically without replacing an entry that appeared after lstat.
+                    guard renamex_np(pending.path, candidate.path, UInt32(RENAME_EXCL)) == 0 else {
+                        return .failure(errno == EEXIST ? .taken(candidate) : .notWritable)
+                    }
+                } catch { return .failure(.notWritable) }
+                guard hash(candidate) == contentHash else { return .failure(.notWritable) }
+            }
+            records[candidate.path] = "\(time) \(contentHash)"
+            written = records
+            return .success(candidate)
+        }
+        return .failure(.notWritable)
     }
 
     /// Removes the hand-off files written more than `age` seconds ago (all of them for 0). A file that

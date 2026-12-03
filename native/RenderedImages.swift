@@ -29,9 +29,9 @@ struct RenderedImageExport {
     let markdown: String
     let images: [(name: String, png: Data)]
 
-    init?(markdown: String, screenshot: CGImage?, regions: [RenderedImageRegion]) {
+    init?(document: HandoffDocument, screenshot: CGImage?, regions: [RenderedImageRegion]) {
         if regions.isEmpty {
-            self.markdown = markdown
+            self.markdown = document.indexed()
             self.images = []
             return
         }
@@ -53,7 +53,7 @@ struct RenderedImageExport {
             text += "- [Image \(index)](\(name)) <!-- message \(region.message) · visual \(region.visual) -->\n"
             images.append((name, data))
         }
-        self.markdown = text + "\n---\n\n" + markdown
+        self.markdown = document.indexed(preface: text + "\n---\n\n")
         self.images = images
     }
 
@@ -62,7 +62,7 @@ struct RenderedImageExport {
         let staging = parent.appendingPathComponent(".add-to-claude-\(UUID().uuidString)", isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? manager.removeItem(at: staging) }
-        try Data(HandoffFiles.withTurnIndex(markdown).utf8).write(to: staging.appendingPathComponent("conversation.md"), options: .atomic)
+        try Data(markdown.utf8).write(to: staging.appendingPathComponent("conversation.md"), options: .atomic)
         for image in images {
             try image.png.write(to: staging.appendingPathComponent(image.name), options: .atomic)
         }

@@ -9,6 +9,7 @@ private let sfSymbols: [String: String] = [
     "refresh": "arrow.clockwise",
     "external": "arrow.up.right.square",
     "camera": "camera",
+    "capture-text": "text.viewfinder",
     "download": "arrow.down.circle",
     "pin": "pin",
     "pinned": "pin.fill",

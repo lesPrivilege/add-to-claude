@@ -11,14 +11,20 @@ private let signInHosts: Set<String> = ["chatgpt.com", "chat.openai.com", "auth.
 
 /// The chat root (new chat), where a conversation URL is assigned only after the first reply starts.
 func isChatRoot(_ url: URL?) -> Bool {
-    guard pageKey(url) != nil, let path = url?.path else { return false }
-    return path == "/" || path.range(of: #"^/g/[A-Za-z0-9_-]+/?$"#, options: .regularExpression) != nil
+    guard pageKey(url) != nil, let path = url?.path(percentEncoded: true) else { return false }
+    return path.isEmpty || path == "/" || path.range(of: #"^/g/[A-Za-z0-9_-]{1,200}/?$"#, options: .regularExpression) != nil
+}
+
+func capturePageKey(_ url: URL?) -> String? {
+    guard let page = pageKey(url), sourceConversationId(page) != nil || isChatRoot(url) else { return nil }
+    return page
 }
 
 func pageKey(_ url: URL?) -> String? {
     guard let url, url.scheme == "https", let host = url.host, chatHosts.contains(host),
           url.user == nil, url.password == nil, url.port == nil || url.port == 443 else { return nil }
-    return "https://\(host)\(url.path)"
+    let path = url.path(percentEncoded: true)
+    return "https://\(host)\(path.isEmpty ? "/" : path)"
 }
 
 /// Source pages are stable references. A download request or its signed URL is not a source page.
@@ -98,10 +104,18 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             DispatchQueue.main.async { self?.back.isEnabled = view.canGoBack }
         }
         bar.retryCapture = { [weak self] page in self?.retryCapture(on: page) }
-        bar.withFiles = { [weak self] prepared, folder in self?.withFiles(prepared, relativeTo: folder) ?? (prepared.markdown, "") }
+        bar.captureVisible = { [weak self] page, done in
+            guard let self, page == pageKey(self.web.url) else { return done(false) }
+            self.web.callAsyncJavaScript("return globalThis.addToClaudeCaptureVisible?.(page) === true",
+                                         arguments: ["page": page], in: nil, in: .defaultClient) { result in
+                guard case .success(let value) = result else { return done(false) }
+                done(value as? Bool == true)
+            }
+        }
+        bar.withFiles = { [weak self] prepared, folder in self?.withFiles(prepared, relativeTo: folder) ?? (prepared.document, "") }
         bar.selectedDownloads = { [weak self] prepared in self?.selectedDownloads(for: prepared.page) ?? [] }
         bar.fileRows = { [weak self] in self?.fileRows() ?? [] }
-        bar.downloadFiles = { [weak self] ids, done in self?.downloadSelected(ids, done: done) ?? done() }
+        bar.downloadFiles = { [weak self] ids, done in self?.downloadSelected(ids, done: done) ?? done(nil) }
         bar.project = { [weak self] prepared, turns, note, done in
             guard let self else { return done(.failure("The panel closed.")) }
             self.project(prepared, turns: turns, note: note, done: done)
@@ -109,6 +123,15 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         bar.isCurrent = { [weak self] candidate in
             guard let self, let prepared = self.prepared else { return false }
             return prepared.revision == candidate.revision && pageKey(self.web.url) == candidate.page
+        }
+        bar.checkProvisional = { [weak self] capture, done in
+            guard let self, let token = capture.provisionalToken, self.bar.isCurrent(capture) else { return done(false) }
+            self.web.callAsyncJavaScript("return globalThis.addToClaudeCheckProvisional?.(page, token) === true",
+                                         arguments: ["page": capture.page, "token": token.uuidString.lowercased()],
+                                         in: nil, in: .defaultClient) { [weak self] result in
+                guard let self, self.bar.isCurrent(capture), case .success(let value) = result else { return done(false) }
+                done(value as? Bool == true)
+            }
         }
 
         let column = NSStackView(views: [header(), notice, web, bar.view])
@@ -163,7 +186,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     @objc private func exportVisibleChat() {
         guard !panelOpen else { return }
         guard let page = pageKey(web.url), sourceConversationId(page) != nil else {
-            return bar.imageExportStatus("Waiting for readable chat content.", success: false)
+            return bar.saveStatus("Waiting for readable chat content.", success: false)
         }
         panelOpen = true
         captureVisibleChat(page: page) { [weak self] result in
@@ -171,7 +194,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             switch result {
             case .failure(let reason):
                 self.panelOpen = false
-                self.bar.imageExportStatus(reason, success: false)
+                self.bar.saveStatus(reason, success: false)
             case .success(let export, let title):
                 let panel = NSOpenPanel()
                 panel.level = aboveChatPanel
@@ -187,9 +210,9 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
                     guard response == .OK, let parent = panel.url else { return }
                     do {
                         let folder = try export.save(in: parent, title: title)
-                        self.bar.imageExportStatus("Saved \(folder.lastPathComponent).", success: true)
+                        self.bar.saveStatus("Saved \(folder.lastPathComponent).", success: true)
                     } catch {
-                        self.bar.imageExportStatus("Could not save the image export.", success: false)
+                        self.bar.saveStatus("Could not save the image export.", success: false)
                     }
                 }
             }
@@ -216,7 +239,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
                   let regions = RenderedImageRegion.read(rawRegions, turns: frozen.turns) else {
                 return done(.failure("There are no readable turns on the visible page."))
             }
-            let markdown = self.withFiles(frozen).0
+            let document = self.withFiles(frozen).0
             let finish = { [weak self] (bitmap: CGImage?) in
                 guard let self, pageKey(self.web.url) == page else { return done(.failure(changed)) }
                 self.web.callAsyncJavaScript("return addToClaudeFinishVisibleExport(page, token)",
@@ -226,7 +249,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
                           RenderedImageRegion.read(value, turns: frozen.turns) == regions else {
                         return done(.failure(changed))
                     }
-                    guard let export = RenderedImageExport(markdown: markdown, screenshot: bitmap, regions: regions) else {
+                    guard let export = RenderedImageExport(document: document, screenshot: bitmap, regions: regions) else {
                         return done(.failure("The visible images could not be cropped."))
                     }
                     done(.success(export, title: frozen.title))
@@ -300,7 +323,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             HandoffTrace.event("source=\(name) after=\(Int(Date().timeIntervalSince(sourceSince)))s")
             sourceSince = Date()
         }
-        if let ready = state.prepared {
+        if let ready = state.prepared, !ready.manuallyCaptured {
             rememberedPrepared[ready.page] = ready
             rememberedOrder.removeAll { $0 == ready.page }
             rememberedOrder.append(ready.page)
@@ -310,7 +333,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             }
         }
         source = state
-        bar.show(state)
+        bar.show(state, capturePage: capturePageKey(web.url))
     }
     private var sourceSince = Date()
 
@@ -348,16 +371,20 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
               page.hasPrefix("https://\(message.frameInfo.securityOrigin.host)/") else { return }
         switch kind {
         case "ready":
+            let manual = body["capture"] as? String == "visible"
+            guard page == pageKey(web.url) || (!manual && isChatRoot(web.url)) else { return }
             if !UserDefaults.standard.bool(forKey: Self.signInNoteKey) {
                 UserDefaults.standard.set(true, forKey: Self.signInNoteKey)
                 notice.dismiss()
             }
-            // A late answer for a conversation the panel has already left is not the one on screen.
-            guard page == pageKey(web.url) || isChatRoot(web.url) else { return }
             guard let prepared = parseReady(body, page: page) else {
                 return set(.unavailable("This conversation could not be read.", retryPage: page))
             }
             set(source.received(prepared))
+        case "visible-invalidated":
+            guard let current = prepared, current.page == page, let token = current.provisionalToken,
+                  let string = body["provisional"] as? String, UUID(uuidString: string) == token else { return }
+            set(.waiting)
         case "file":
             // A link the page itself requested for one of its files; only https on ChatGPT's own hosts.
             guard let id = body["id"] as? String, let text = body["url"] as? String, let url = URL(string: text),
@@ -398,8 +425,9 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     func project(_ prepared: Prepared, turns: [TurnInfo], note: String,
                  done: @escaping (ProjectionResult) -> Void) {
         guard self.prepared?.revision == prepared.revision, !turns.isEmpty else { return done(.failure("The conversation changed.")) }
-        web.callAsyncJavaScript("return addToClaudeProject(page, turns, note)",
-                                arguments: ["page": prepared.page, "turns": turns.map { ["id": $0.id, "sha256": $0.sha256] }, "note": note],
+        web.callAsyncJavaScript("return addToClaudeProject(page, turns, note, token)",
+                                arguments: ["page": prepared.page, "turns": turns.map { ["id": $0.id, "sha256": $0.sha256] }, "note": note,
+                                            "token": prepared.provisionalToken?.uuidString.lowercased() ?? ""],
                                 in: nil, in: .defaultClient) { [weak self] outcome in
             guard let self, self.prepared?.revision == prepared.revision else { return done(.failure("The conversation changed.")) }
             guard case .success(let value) = outcome, let body = value as? [String: Any] else {
@@ -421,7 +449,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         saved.copy(page: page, file: file.id + "|" + file.messageId)
     }
 
-    private func withFiles(_ prepared: Prepared, relativeTo folder: URL? = nil) -> (String, String) {
+    private func withFiles(_ prepared: Prepared, relativeTo folder: URL? = nil) -> (HandoffDocument, String) {
         linkFiles(prepared, copies: Dictionary(uniqueKeysWithValues: prepared.attachments.compactMap { file in
             savedFile(file, on: prepared.page).map { (file.key, $0) }
         }), relativeTo: folder)
@@ -435,7 +463,12 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     private func fileRows() -> [FileRow] {
         guard let prepared else { return [] }
         return prepared.attachments.map { file in
-            FileRow(id: file.key, name: file.name, turn: file.turn, saved: savedFile(file, on: prepared.page)?.path)
+            let page = prepared.page
+            let path = savedFile(file, on: page)?.path
+            return FileRow(id: file.key, name: file.name, turn: file.turn, saved: path) { [weak self] in
+                guard let self, let path else { return false }
+                return self.prepared?.page == page && self.savedFile(file, on: page)?.path == path
+            }
         }
     }
 
@@ -478,27 +511,27 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     }
 
     /// Downloads the chosen files that are not saved yet into the conversation's folder.
-    private func downloadSelected(_ keys: [String], done: @escaping () -> Void) {
-        guard let prepared, pageKey(web.url) == prepared.page else { return done() }
-        let wanted = prepared.attachments.filter { keys.contains($0.key) && savedFile($0, on: prepared.page) == nil }
-        guard !wanted.isEmpty else { return done() }
-        resolveLinks(wanted, in: prepared) { [weak self] in self?.download(wanted, of: prepared, done: done) ?? done() }
+    private func downloadSelected(_ keys: [String], done: @escaping (String?) -> Void) {
+        guard let prepared, pageKey(web.url) == prepared.page else { return done(nil) }
+        let selected = Set(keys)
+        let wanted = prepared.attachments.filter { selected.contains($0.key) && savedFile($0, on: prepared.page) == nil }
+        guard !wanted.isEmpty else { return done(nil) }
+        resolveLinks(wanted, in: prepared) { [weak self] in self?.download(wanted, of: prepared, done: done) ?? done(nil) }
     }
 
-    private func download(_ wanted: [Attachment], of prepared: Prepared, done: @escaping () -> Void) {
-        guard pageKey(web.url) == prepared.page, self.prepared?.revision == prepared.revision else { return done() }
+    private func download(_ wanted: [Attachment], of prepared: Prepared, done: @escaping (String?) -> Void) {
+        guard pageKey(web.url) == prepared.page, self.prepared?.revision == prepared.revision else { return done(nil) }
         let items = wanted.compactMap { file in
             link(for: file, in: prepared).map { FileFetcher.Item(key: file.key, link: FileLink(url: $0.url, name: file.name, seen: $0.seen)) }
         }
         let gone = wanted.filter { link(for: $0, in: prepared) == nil && goneFiles[prepared.page]?.contains($0.id + "|" + $0.messageId) == true }.count
         guard !items.isEmpty else {
-            bar.filesChanged(gone == wanted.count
+            return done(gone == wanted.count
                 ? "ChatGPT no longer has \(wanted.count == 1 ? wanted[0].name : "these \(wanted.count) files"): a task's files expire after it ends."
                 : "No download link for \(wanted.count == 1 ? wanted[0].name : "\(wanted.count) files"). Use ChatGPT’s Download, then select the file in Downloaded Files.")
-            return done()
         }
         fetcher.fetch(items, into: downloadFolder(prepared.title)) { [weak self] outcomes in
-            guard let self else { return }
+            guard let self else { return done(nil) }
             for file in wanted {
                 if let outcome = outcomes[file.key], let path = outcome.path, let hash = outcome.sha256 {
                     self.saved.saved(page: prepared.page, file: file.id + "|" + file.messageId, path: path, sha256: hash)
@@ -509,10 +542,9 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             for problem in Set(failed) { HandoffTrace.event("file-download-failed problem=\(problem.replacingOccurrences(of: " ", with: "-"))") }
             if wanted.count > items.count { HandoffTrace.event("file-download-unlinked count=\(wanted.count - items.count)") }
             let unlinked = wanted.count - items.count
-            self.bar.filesChanged((failed.isEmpty ? "\(outcomes.count) file\(outcomes.count == 1 ? "" : "s") saved."
+            done((failed.isEmpty ? "\(outcomes.count) file\(outcomes.count == 1 ? "" : "s") saved."
                                    : "\(outcomes.count - failed.count) saved; \(failed.count) failed: \(failed[0]).")
                                   + (unlinked > 0 ? (gone == unlinked ? " \(unlinked) no longer on ChatGPT." : " \(unlinked) had no download link.") : ""))
-            done()
         }
     }
 
@@ -722,13 +754,14 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     }
 
     func selectedDownloads(for page: String) -> [DownloadedArtifact] {
+        guard sourceConversationId(page) != nil else { return [] }
         let selected = includedDownloads[page] ?? []
         return downloadedArtifacts.filter { selected.contains($0.id) }
     }
 
     @discardableResult
     func includeDownload(_ id: UUID, on page: String, include: Bool) -> Bool {
-        guard prepared?.page == page, pageKey(web.url) == page,
+        guard sourceConversationId(page) != nil, prepared?.page == page, pageKey(web.url) == page,
               let file = downloadedArtifacts.first(where: { $0.id == id }) else { return false }
         if include {
             guard file.matchesDisk else {
@@ -758,7 +791,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
 
     @objc private func showDownloads() {
         downloadsPopover?.close()
-        let page = prepared?.page == pageKey(web.url) ? prepared?.page : nil
+        let page = prepared.flatMap { $0.sourceId != nil && $0.page == pageKey(web.url) ? $0.page : nil }
         let popover = NSPopover()
         popover.behavior = .transient
         popover.contentViewController = downloadedFilesContent(Array(downloadedArtifacts.reversed()),

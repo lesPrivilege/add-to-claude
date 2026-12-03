@@ -23,8 +23,12 @@ PLIST
 xcrun --sdk macosx swiftc -swift-version 5 -target "$(uname -m)-apple-macos14.0" -parse-as-library -framework AppKit \
   "$project_root/tests/native/Frames.swift" "$project_root/tests/native/AccessibilityFixture.swift" \
   -o "$fixture_bundle/Contents/MacOS/Fixture"
+app=()
+for file in "$project_root/native"/*.swift; do
+  [[ $file == */Main.swift || $file == */App.swift || $file == */Updates.swift ]] || app+=("$file")
+done
 xcrun --sdk macosx swiftc -swift-version 5 -target "$(uname -m)-apple-macos14.0" -parse-as-library -framework AppKit -framework ApplicationServices \
-  "$project_root/native/Composer.swift" "$project_root/tests/native/AccessibilityTests.swift" "$project_root/tests/native/Frames.swift" \
+  "${app[@]}" "$project_root/tests/native/AccessibilityTests.swift" "$project_root/tests/native/Frames.swift" \
   -o "$fixture_root/accessibility-tests"
 mkfifo -m 600 "$fixture_root/requests" "$fixture_root/responses"
 "$fixture_root/accessibility-tests" "$fixture_bundle" "$fixture_root"

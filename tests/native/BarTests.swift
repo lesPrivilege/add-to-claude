@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import ApplicationServices
 
 // The bar's logic that needs no window: the one-line mention a terminal is given, which apps count as
 // terminals, the hand-off files' lifecycle, and how a drag paints the turn list. A throwaway folder; no
@@ -58,21 +59,18 @@ import Foundation
         guard case .success(let first) = store.write("# One\n", title: "Plan", name: name(a, w1)) else { return check(false, "first write") }
         check(first.lastPathComponent == name(a, w1) && first.deletingLastPathComponent().lastPathComponent == "Plan", "in the conversation's folder")
         check(try String(contentsOf: first) == "# One\n", "the text as given")
-        guard case .success(let second) = store.write("# Two\n", title: "Plan", name: name(a, w1)) else { return check(false, "second write") }
-        check(try second == first && String(contentsOf: first) == "# Two\n", "replace mode overwrites same name")
-
-        // Non-replacing mode preserves earlier incremental hand-offs and reuses identical content.
+        // New content preserves earlier hand-offs. Identical content reuses the existing file.
         let scoped = HandoffFiles.name(conversation: a, window: w1, unsaved: "R1", scope: "t1-2")
-        guard case .success(let inc1) = store.write("# Batch 1\n", title: "Incremental", name: scoped, replace: false) else { return check(false, "inc1 write") }
-        guard case .success(let inc1Same) = store.write("# Batch 1\n", title: "Incremental", name: scoped, replace: false) else { return check(false, "inc1 identical reuse") }
+        guard case .success(let inc1) = store.write("# Batch 1\n", title: "Incremental", name: scoped) else { return check(false, "inc1 write") }
+        guard case .success(let inc1Same) = store.write("# Batch 1\n", title: "Incremental", name: scoped) else { return check(false, "inc1 identical reuse") }
         check(inc1Same == inc1, "identical content reuses the same file")
-        guard case .success(let inc2) = store.write("# Batch 1 revised\n", title: "Incremental", name: scoped, replace: false) else { return check(false, "inc2 write") }
+        guard case .success(let inc2) = store.write("# Batch 1 revised\n", title: "Incremental", name: scoped) else { return check(false, "inc2 write") }
         check(inc2 != inc1 && inc2.lastPathComponent == "handoff-6812a3f0-9f8e7d-t1-2-2.add-to-claude.md", "different content gets numbered suffix")
         check(try String(contentsOf: inc1) == "# Batch 1\n" && String(contentsOf: inc2) == "# Batch 1 revised\n", "earlier incremental file stays intact")
 
         // Turn index: omitted for short files, exact 1-based line ranges for multi-turn files.
         let shortDoc = "# Small\n\n## Turn 1 — User\n<!-- source: m1 -->\n\nHi\n"
-        check(HandoffFiles.withTurnIndex(shortDoc) == shortDoc, "short hand-off omits turn index")
+        check(HandoffDocument(markdown: shortDoc, turnBounds: [2, 6]).indexed() == shortDoc, "short hand-off omits turn index")
         let fourTurns = """
         # Plan
 
@@ -100,7 +98,9 @@ import Foundation
 
         Final answer
         """
-        let indexedDoc = HandoffFiles.withTurnIndex(fourTurns)
+        let inputLines = fourTurns.components(separatedBy: "\n")
+        let bounds = inputLines.indices.filter { inputLines[$0].hasPrefix("## Turn ") && !inputLines[$0].hasPrefix("## Turn 99") }
+        let indexedDoc = HandoffDocument(markdown: fourTurns, turnBounds: bounds + [inputLines.count]).indexed()
         let indexedLines = indexedDoc.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         check(indexedDoc.contains("<!-- turn-index\n"), "4+ turns includes turn index")
         check(indexedDoc.components(separatedBy: "Turn 99").count == 2, "fenced headings are not indexed")
@@ -128,21 +128,34 @@ import Foundation
                                      ], verifiedWithFiles: false)
         let sha = String(repeating: "a", count: 64)
         let copies = ["f1": (path: sameDirFile, sha256: sha), "f2": (path: otherDirFile, sha256: sha)]
-        let (relText, _) = linkFiles(prepWithFiles, copies: copies, relativeTo: convFolder)
+        let relText = linkFiles(prepWithFiles, copies: copies, relativeTo: convFolder).0.markdown
         check(relText.contains("- report.pdf — `./report.pdf` · sha256 \(sha)"), "same-folder attachment uses relative ./ path")
         check(relText.contains("- notes.txt — `\(otherDirFile.path)` · sha256 \(sha)"), "external attachment keeps absolute path")
-        let (absText, _) = linkFiles(prepWithFiles, copies: copies)
+        let absText = linkFiles(prepWithFiles, copies: copies).0.markdown
         check(absText.contains("- report.pdf — `\(sameDirFile.path)` · sha256 \(sha)"), "inline mode keeps absolute path")
+
+        let plainFile = root.appendingPathComponent("same 2.txt")
+        try Data("same bytes".utf8).write(to: plainFile)
+        let earlierLink = root.appendingPathComponent("same.txt")
+        try FileManager.default.createSymbolicLink(at: earlierLink, withDestinationURL: plainFile)
+        check(reuseIdentical(plainFile, sha256: sha256(of: plainFile)!, name: "same.txt") == plainFile &&
+              FileManager.default.fileExists(atPath: plainFile.path), "a same-name symlink never replaces a downloaded regular file")
 
         // Two conversations with one title: two files, neither overwrites the other's.
         guard case .success(let other) = store.write("# Other\n", title: "Plan", name: name(b, w1)) else { return check(false, "same title") }
-        check(try other != first && String(contentsOf: first) == "# Two\n" && String(contentsOf: other) == "# Other\n", "same title, separate files")
+        check(try other != first && String(contentsOf: first) == "# One\n" && String(contentsOf: other) == "# Other\n", "same title, separate files")
 
         let foreign = root.appendingPathComponent("Theirs").appendingPathComponent(name(a, w1))
         try FileManager.default.createDirectory(at: foreign.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("mine".utf8).write(to: foreign)
         check(store.write("# Three\n", title: "Theirs", name: name(a, w1)) == .failure(.taken(foreign)), "a file Add did not write is never replaced")
         check(try String(contentsOf: foreign) == "mine", "and stays as it was")
+        let dangling = foreign.deletingLastPathComponent().appendingPathComponent(name(a, w2))
+        let missing = root.appendingPathComponent("missing.md")
+        try FileManager.default.createSymbolicLink(at: dangling, withDestinationURL: missing)
+        check(store.write("# Three\n", title: "Theirs", name: name(a, w2)) == .failure(.taken(dangling)) &&
+              (try? FileManager.default.destinationOfSymbolicLink(atPath: dangling.path)) == missing.path,
+              "a dangling symbolic link is also a foreign entry and stays intact")
         check(store.write(String(repeating: "a", count: maximumMarkdownBytes + 1), title: "Big", name: name(a, w1)) == .failure(.tooLarge), "bounded size")
 
         // A hand-off file the user edited is theirs now: not replaced, not removed.
@@ -171,6 +184,16 @@ import Foundation
         try FileManager.default.removeItem(at: gone)
         store.clear()
         check(defaults.dictionary(forKey: "HandoffFiles")?.isEmpty ?? true, "a missing file is forgotten")
+
+        guard case .success(let replaced) = store.write("# Same\n", title: "Replaced", name: name(a, w2)) else { return check(false, "tracked file") }
+        let originalBytes = replaced.deletingLastPathComponent().appendingPathComponent("moved.md")
+        try FileManager.default.moveItem(at: replaced, to: originalBytes)
+        try FileManager.default.createSymbolicLink(at: replaced, withDestinationURL: originalBytes)
+        check(store.write("# Same\n", title: "Replaced", name: name(a, w2)) == .failure(.taken(replaced)),
+              "a tracked name replaced with a symlink cannot be reused even when bytes match")
+        store.clear()
+        check((try? FileManager.default.destinationOfSymbolicLink(atPath: replaced.path)) == originalBytes.path,
+              "retention cleanup leaves the replacement symlink intact")
     }
 
     static func terminals() {
@@ -206,6 +229,162 @@ import Foundation
         apply([1: clear.state])
         apply(clear.move(to: 3, isChecked: isChecked))
         check(checked == [0], "rows 1–3 cleared")
+    }
+
+    static func repeatConfirmation() {
+        let app = NSRunningApplication.current
+        let window = WindowChoice(app: app, launchDate: Date(), window: AXUIElementCreateApplication(app.processIdentifier),
+                                  title: "Synthetic composer")
+        let identity = TargetIdentity(app: "com.example.composer", conversation: "sample", confidence: .verified)
+        let log = DeliveryLog(file: nil, remember: { false }, retentionDays: { 30 })
+        let turn = TurnInfo(id: "m1", role: "user", position: 1, preview: "Synthetic",
+                            sha256: String(repeating: "a", count: 64), files: [])
+        let receipt = log.begin(source: "synthetic", target: identity, mode: "all", turns: [turn], attachments: [])
+        log.move(receipt, to: .insertionAttempted)
+        log.move(receipt, to: .composerInserted)
+        func capture(_ text: String) -> Prepared {
+            Prepared(revision: UUID(), page: "https://chatgpt.com/c/synthetic", markdown: text, title: "Synthetic",
+                     turns: 1, files: 0, verification: "verified", issues: [], attachments: [],
+                     verifiedWithFiles: false, turnList: [turn])
+        }
+        func button(_ title: String, in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == title { return button }
+            return view.subviews.lazy.compactMap { button(title, in: $0) }.first
+        }
+        let bar = HandoffBar()
+        bar.isTrusted = { true }
+        bar.log = log
+        let view = bar.view
+        bar.select(window, identity: identity)
+        let initial = capture("# Synthetic")
+        bar.show(.ready(initial))
+        // Use the actual bar action so this test covers the visible confirmation.
+        func clickAdd(_ view: NSView) -> Bool {
+            if let control = view as? NSButton, control.title.hasPrefix("Add to ") {
+                control.performClick(nil)
+                return true
+            }
+            return view.subviews.contains { clickAdd($0) }
+        }
+        check(clickAdd(view) && button("Add Again", in: view) != nil, "repeated Add offers confirmation")
+        bar.show(.ready(initial, replying: true))
+        check(button("Add Again", in: view) != nil, "the same capture keeps confirmation while a reply runs")
+        bar.show(.ready(capture("# Updated")))
+        check(button("Add Again", in: view) == nil, "updated source removes an old repeat confirmation")
+    }
+
+    static func handoffOptions() {
+        let downloads = UserDefaults.standard.object(forKey: Preferences.downloadOnAdd)
+        UserDefaults.standard.set(true, forKey: Preferences.downloadOnAdd)
+        defer { UserDefaults.standard.set(downloads, forKey: Preferences.downloadOnAdd) }
+        let app = NSRunningApplication.current
+        let window = WindowChoice(app: app, launchDate: Date(), window: AXUIElementCreateApplication(app.processIdentifier), title: "Synthetic")
+        let turn = TurnInfo(id: "m1", role: "user", position: 1, preview: "Synthetic", sha256: String(repeating: "a", count: 64), files: ["chart"])
+        let file = Attachment(key: "chart", id: "file-chart", name: "chart.png", label: "chart.png", turn: 1, messageId: "m1", line: 0, check: -1)
+        let bar = HandoffBar()
+        bar.isTrusted = { true }
+        let prepared = Prepared(revision: UUID(), page: "https://chatgpt.com/c/synthetic", markdown: "# Synthetic", title: "Synthetic",
+                                turns: 1, files: 1, verification: "partial", issues: [], attachments: [file], verifiedWithFiles: true, turnList: [turn])
+        let view = bar.view
+        bar.show(.ready(prepared))
+        bar.select(window, identity: TargetIdentity(app: "com.example.composer", conversation: "start", confidence: .verified))
+        func scopeControl(_ view: NSView) -> NSPopUpButton? {
+            if let button = view as? NSPopUpButton, button.item(withTitle: "Latest exchange") != nil { return button }
+            return view.subviews.lazy.compactMap(scopeControl).first
+        }
+        guard let scope = scopeControl(view) else { return check(false, "the scope menu offers the latest exchange") }
+        scope.menu?.performActionForItem(at: scope.indexOfItem(withTitle: "Latest exchange"))
+        check(scope.item(withTitle: "Latest exchange")?.state == .on, "latest exchange is shown as the selected scope")
+        let title = "Use Existing Files for This Add"
+        guard scope.indexOfItem(withTitle: title) >= 0 else { return check(false, "the scope menu offers a one-time file strategy") }
+        scope.menu?.performActionForItem(at: scope.indexOfItem(withTitle: title))
+        check(scope.item(withTitle: title)?.state == .on, "the file strategy is visible while armed")
+        bar.select(window, identity: TargetIdentity(app: "com.example.composer", conversation: "another", confidence: .verified))
+        check(scope.item(withTitle: title)?.state == .off && UserDefaults.standard.bool(forKey: Preferences.downloadOnAdd),
+              "changing targets clears the one-time choice while automatic downloads stay enabled in Settings")
+    }
+
+    static func attachmentWait() {
+        let bar = HandoffBar()
+        var trusted = true
+        bar.isTrusted = { trusted }
+        let view = bar.view
+        var callbacks: [(String?) -> Void] = []
+        bar.downloadFiles = { _, done in callbacks.append(done) }
+        let first = prepared("https://chatgpt.com/c/first")
+        bar.show(.ready(first))
+        var delivered = 0
+        var skipped = 0
+        var discarded = 0
+        var revoked = 0
+        let complete: (HandoffBar.FileWaitResult) -> Void = { result in
+            switch result {
+            case .downloaded: delivered += 1
+            case .existing: skipped += 1
+            case .obsolete: discarded += 1
+            case .accessRevoked: revoked += 1
+            }
+        }
+        func proceed(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == "Add with Existing Files" { return button }
+            return view.subviews.lazy.compactMap(proceed).first
+        }
+        bar.waitForFiles(["one"], revision: first.revision, done: complete)
+        guard let button = proceed(in: view) else { return check(false, "the waiting bar offers a way to continue") }
+        bar.filesChanged("A different download finished.")
+        bar.saveStatus("An earlier export finished.", success: true)
+        check(proceed(in: view) === button, "unrelated completions leave the current waiting action in place")
+        button.performClick(nil)
+        check(skipped == 1 && delivered == 0, "clicking through lets the hand-off proceed before the fetch answers")
+        bar.waitForFiles(["two"], revision: first.revision, done: complete)
+        callbacks[0]("The first transfer finished late.")
+        check(skipped == 1 && delivered == 0, "a late download cannot continue an earlier or newer Add")
+        callbacks[1]("The second file is saved.")
+        check(delivered == 1, "the current download can still continue Add normally")
+        bar.waitForFiles(["three"], revision: first.revision, done: complete)
+        let second = prepared("https://chatgpt.com/c/second")
+        bar.show(.ready(second))
+        callbacks[2]("The old conversation's transfer finished.")
+        check(discarded == 1 && delivered == 1, "a new capture abandons the waiting Add even before the download answers")
+        bar.waitForFiles(["four"], revision: second.revision, done: complete)
+        trusted = false
+        bar.filesChanged(nil)
+        callbacks[3]("Transfer completed after Accessibility was revoked.")
+        check(revoked == 1 && delivered == 1, "revoking Accessibility abandons the waiting Add")
+    }
+
+    static func copyRequestKeepsNewerClipboard() {
+        let bar = HandoffBar()
+        bar.isTrusted = { false }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        bar.copyPasteboard = board
+        let turns = (1...4).map { index in
+            TurnInfo(id: "turn-\(index)", role: index.isMultiple(of: 2) ? "assistant" : "user",
+                     position: index, preview: "Synthetic", sha256: String(repeating: "a", count: 64), files: [])
+        }
+        var captured = prepared("https://chatgpt.com/c/clipboard")
+        captured.turnList = turns
+        let revision = captured.revision
+        bar.isCurrent = { $0.revision == revision }
+        var complete: ((ProjectionResult) -> Void)?
+        bar.project = { _, chosen, _, reply in
+            check(chosen.map(\.position) == [3, 4], "Copy Latest asks for the final two turns")
+            complete = reply
+        }
+        let view = bar.view
+        bar.show(.ready(captured))
+        func copyLatest(_ view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == "Copy Latest" { return button }
+            return view.subviews.lazy.compactMap(copyLatest).first
+        }
+        copyLatest(view)?.performClick(nil)
+        check(complete != nil, "the panel starts a scoped copy without a target window")
+        board.clearContents()
+        board.setString("A newer copy from another action", forType: .string)
+        complete?(.success(ProjectedText(markdown: "A delayed result", attachments: [], verification: "verified",
+                                         verifiedWithFiles: false, checks: [:], turnBounds: [])))
+        check(board.string(forType: .string) == "A newer copy from another action", "a delayed projection leaves the newer clipboard value intact")
     }
 
     static func prepared(_ page: String) -> Prepared {
@@ -262,10 +441,15 @@ import Foundation
     }
 
     static func main() throws {
+        _ = NSApplication.shared
         sources()
         mentions()
         terminals()
         drags()
+        repeatConfirmation()
+        handoffOptions()
+        attachmentWait()
+        copyRequestKeepsNewerClipboard()
         try files()
         print("PASS bar: \(checks) checks")
     }

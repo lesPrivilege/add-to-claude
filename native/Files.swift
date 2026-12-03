@@ -62,7 +62,10 @@ func freePath(in folder: URL, for name: String, reserved: Set<URL> = []) -> URL 
 /// (the same file downloaded again), keep the earlier one and remove the new copy.
 func reuseIdentical(_ path: URL, sha256 hash: String, name: String) -> URL {
     let earlier = path.deletingLastPathComponent().appendingPathComponent(name)
-    guard earlier.standardizedFileURL != path.standardizedFileURL, sha256(of: earlier) == hash else { return path }
+    guard earlier.standardizedFileURL != path.standardizedFileURL,
+          let values = try? earlier.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+          values.isRegularFile == true, values.isSymbolicLink != true,
+          sha256(of: earlier) == hash else { return path }
     try? FileManager.default.removeItem(at: path)
     return earlier
 }
@@ -116,16 +119,19 @@ func includingArtifacts(_ artifacts: [DownloadedArtifact], in markdown: String) 
             .replacingOccurrences(of: "[", with: "\\[").replacingOccurrences(of: "]", with: "\\]")
             .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
         let source = file.source.map { " · Source: <\($0)>" } ?? ""
-        let path = file.path.path
-        guard path.rangeOfCharacter(from: .newlines) == nil, file.matchesDisk else {
+        guard let path = markdownFilePath(file.path.path), file.matchesDisk else {
             return "- \(name) — local file missing or changed\(source)"
         }
-        let ticks = path.split(whereSeparator: { $0 != "`" }).map(\.count).max() ?? 0
-        let fence = String(repeating: "`", count: ticks + 1)
-        let pathText = ticks == 0 ? "\(fence)\(path)\(fence)" : "\(fence) \(path) \(fence)"
-        return "- \(name) — \(pathText) · sha256 \(file.sha256)\(source)"
+        return "- \(name) — \(path) · sha256 \(file.sha256)\(source)"
     }
     return markdown + "\n\n## Selected files\n\n" + lines.joined(separator: "\n") + "\n"
+}
+
+func markdownFilePath(_ path: String) -> String? {
+    guard path.rangeOfCharacter(from: .newlines) == nil else { return nil }
+    let ticks = path.split(whereSeparator: { $0 != "`" }).map(\.count).max() ?? 0
+    let fence = String(repeating: "`", count: ticks + 1)
+    return ticks == 0 ? "\(fence)\(path)\(fence)" : "\(fence) \(path) \(fence)"
 }
 
 extension SavedFiles {
@@ -221,11 +227,15 @@ final class FileFetcher: NSObject, WKDownloadDelegate {
         attempt += 1
         let this = attempt
         web.startDownload(using: URLRequest(url: item.link.url)) { [weak self] download in
-            self?.active = download
+            guard let self, self.attempt == this, self.current != nil else {
+                download.cancel { _ in }
+                return
+            }
+            self.active = download
             download.delegate = self
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in
-            guard let self, self.attempt == this, self.active != nil else { return }
+            guard let self, self.attempt == this, self.current != nil else { return }
             self.active?.cancel { _ in }
             self.finish(Outcome(path: nil, sha256: nil, problem: "the download stalled"))
         }
@@ -233,8 +243,9 @@ final class FileFetcher: NSObject, WKDownloadDelegate {
 
     private func endBatch() {
         let batch = batches.removeFirst()
+        let hasQueuedBatch = !batches.isEmpty
         batch.done(outcomes)
-        start()
+        if hasQueuedBatch { start() }
     }
 
     private func finish(_ outcome: Outcome) {

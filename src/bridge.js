@@ -1,7 +1,9 @@
-import { compile, compileModel, handoff } from './compile.js';
+import { prepareHandoff } from './compile.js';
 import { reconcileChatGPTCapture } from './chatgpt-capture.js';
 import { watchChatGPTDom } from './chatgpt-dom.js';
-import { describeShape } from './shape.js';
+import { readBrowserResponse } from './chatgpt-response.js';
+import { LIMITS } from './model.js';
+import { describeConversationShape } from './shape.js';
 
 // Runs in the app's own WebKit content world. The page shares the DOM but cannot see this code or
 // the native handler. The observer hands over one private port at document start, before any page
@@ -19,8 +21,17 @@ if (handler && window === top) {
   const discardExport = () => {
     imageExport = null;
   };
-  addEventListener('add-to-claude:before-navigation', discardExport);
-  addEventListener('popstate', discardExport);
+  const discardProvisional = () => {
+    if (!last?.provisional) return;
+    const { page, provisional } = last;
+    last = null;
+    displayed = false;
+    handler.postMessage({ kind: 'visible-invalidated', page, provisional: provisional.token });
+  };
+  for (const event of ['add-to-claude:before-navigation', 'popstate', 'pagehide']) {
+    addEventListener(event, discardExport);
+    addEventListener(event, discardProvisional);
+  }
   let displayed = false;
   addEventListener('pageshow', (event) => {
     if (event.persisted) displayed = false;
@@ -43,21 +54,28 @@ if (handler && window === top) {
     page,
     observed = snapshot,
     keepOriginalBranch = observed?.revision === supersededDomRevision,
-    force = false,
+    { force = false, manual = false } = {},
   ) => {
     if (
       !force &&
       displayed &&
       last?.page === page &&
+      last.manual === manual &&
       last.original === original &&
       last.observed === observed &&
       last.keepOriginalBranch === keepOriginalBranch
     )
       return true;
-    const model = read(observed, { keepOriginalBranch });
+    const model = manual
+      ? reconcileChatGPTCapture(null, observed)
+      : read(observed, { keepOriginalBranch });
     if (!model || model.source.url !== page) return false;
     if (!force && displayed && last?.page === page && last.model === model) return true;
-    const result = compile(null, model);
+    const result = prepareHandoff(model, { includeTurnList: true });
+    const provisional =
+      manual && observed.anchorIsCurrent
+        ? { token: crypto.randomUUID(), current: observed.anchorIsCurrent }
+        : null;
     const { markdown, ...summary } = result;
     const key = JSON.stringify(summary);
     if (
@@ -67,6 +85,8 @@ if (handler && window === top) {
       last.markdown === markdown &&
       last.key === key
     ) {
+      // A scheduled DOM read can agree exactly with a snapshot the user just selected.
+      // Keep the shown revision so an Add of that snapshot can finish.
       last = { ...last, original, observed, keepOriginalBranch };
       return true;
     }
@@ -75,13 +95,21 @@ if (handler && window === top) {
       model,
       original,
       observed,
+      manual,
+      provisional,
       keepOriginalBranch,
-      turnList: result.turnList,
+      turnHashes: new Map(result.turnList.map((turn) => [turn.id, turn.sha256])),
       markdown,
       key,
     };
     displayed = true;
-    handler.postMessage({ kind: 'ready', page, ...result });
+    handler.postMessage({
+      kind: 'ready',
+      page,
+      ...(manual ? { capture: 'visible' } : {}),
+      ...(provisional ? { provisional: provisional.token } : {}),
+      ...result,
+    });
     return true;
   };
   const visible = watchChatGPTDom(
@@ -95,15 +123,45 @@ if (handler && window === top) {
         snapshot = next;
       }
       try {
-        return publish(next.source.pageUrl, snapshot, superseded, retry);
+        return publish(next.source.pageUrl, snapshot, superseded, { force: retry });
       } catch {
         // A snapshot that exceeds the projection limit leaves the last readable result in place.
       }
     },
     () => replyingPage === currentPage(),
+    {
+      onDomChanged() {
+        if (last?.provisional && !last.provisional.current()) discardProvisional();
+      },
+    },
   );
   globalThis.addToClaudeReadVisible = visible.schedule;
   globalThis.addToClaudeRetryCapture = (page) => page === currentPage() && visible.retry() === true;
+  globalThis.addToClaudeCaptureVisible = (page) => {
+    if (page !== currentPage()) return false;
+    selectPage(page);
+    try {
+      const observed = visible.read(true);
+      return (
+        observed?.turns.length > 0 && publish(page, observed, false, { force: true, manual: true })
+      );
+    } catch {
+      return false;
+    }
+  };
+  const currentProvisional = (page, token) => {
+    if (
+      page !== currentPage() ||
+      last?.page !== page ||
+      !last.provisional ||
+      last.provisional.token !== token
+    )
+      return false;
+    if (last.provisional.current(true)) return true;
+    discardProvisional();
+    return false;
+  };
+  globalThis.addToClaudeCheckProvisional = currentProvisional;
   // The explicit export freezes its own Markdown and turn mapping in a single page read.
   globalThis.addToClaudeStartVisibleExport = (page) => {
     if (page !== currentPage()) return null;
@@ -112,7 +170,7 @@ if (handler && window === top) {
     if (!snapshot?.turns.length) return null;
     const model = read(snapshot);
     if (!model || model.source.url !== page) return null;
-    const result = compile(null, model);
+    const result = prepareHandoff(model, { includeTurnList: true });
     const token = ++imageExportSequence;
     imageExport = { page, token, turns: model.turns };
     return { ...result, token, regions: visible.media(page, model.turns) };
@@ -140,7 +198,7 @@ if (handler && window === top) {
       port.postMessage({
         kind: 'resolve',
         pageUrl,
-        files: files.slice(0, 200).map((file) => ({
+        files: files.slice(0, LIMITS.maxAttachments).map((file) => ({
           id: String(file?.id ?? ''),
           messageId: String(file?.messageId ?? ''),
         })),
@@ -149,7 +207,7 @@ if (handler && window === top) {
     // The last conversation compiled, kept in this world only, so the app can ask for some of its
     // turns. The app names each turn with the hash it was shown; if the page has since changed any of
     // them, or shows another conversation, nothing is projected.
-    globalThis.addToClaudeProject = (page, turns, note) => {
+    globalThis.addToClaudeProject = (page, turns, note, provisional) => {
       if (
         typeof page !== 'string' ||
         !Array.isArray(turns) ||
@@ -166,16 +224,16 @@ if (handler && window === top) {
         note.length > 64
       )
         return { error: 'Invalid choice of turns.' };
-      const current = new Map(last?.turnList.map((turn) => [turn.id, turn.sha256]) ?? []);
       if (
         !last ||
         last.page !== page ||
         page !== currentPage() ||
-        turns.some((turn) => current.get(turn.id) !== turn.sha256)
+        ((last.provisional || provisional) && !currentProvisional(page, provisional)) ||
+        turns.some((turn) => last.turnHashes.get(turn.id) !== turn.sha256)
       )
         return { error: 'The conversation changed.' };
       try {
-        return handoff(last.model, { turnIds: turns.map((turn) => turn.id), note });
+        return prepareHandoff(last.model, { turnIds: turns.map((turn) => turn.id), note });
       } catch (error) {
         return { error: error.message || 'These turns could not be prepared.' };
       }
@@ -203,6 +261,7 @@ if (handler && window === top) {
       if (String(packet.pageUrl).split(/[?#]/u)[0] !== page) return;
       selectPage(page);
       if (packet.kind === 'changed' || packet.kind === 'replying') {
+        if (packet.kind === 'replying') discardProvisional();
         displayed = false;
         replyingPage = packet.kind === 'replying' ? page : null;
         if (replyingPage) {
@@ -215,13 +274,14 @@ if (handler && window === top) {
       if (packet.kind === 'unavailable') {
         replyingPage = null;
         visible.schedule();
-        if (snapshot?.turns.length && publish(page)) return;
+        if (useVisibleFallback(page)) return;
         return handler.postMessage({ kind: 'unavailable', page, refetch: packet.refetch === true });
       }
       replyingPage = null;
       visible.schedule();
       try {
-        original = compileModel(packet);
+        const { model, conversation } = readBrowserResponse(packet.body, packet);
+        original = model;
         // A recently stopped DOM can still show a different ending. Keep supplements from
         // matching messages, but let only a later change to the rendered turns choose a branch.
         const interim = snapshot?.networkPending ? snapshot : null;
@@ -236,13 +296,17 @@ if (handler && window === top) {
         }
         // Separately, so a structure it cannot describe never costs the result.
         try {
-          handler.postMessage({ kind: 'shape', page, lines: describeShape(packet.body) });
+          handler.postMessage({
+            kind: 'shape',
+            page,
+            lines: describeConversationShape(conversation),
+          });
         } catch {
           /* Diagnostics only. */
         }
       } catch (error) {
         original = null;
-        if (snapshot?.turns.length && publish(page)) return;
+        if (useVisibleFallback(page)) return;
         last = null;
         handler.postMessage({
           kind: 'invalid',
@@ -251,6 +315,14 @@ if (handler && window === top) {
         });
       }
     };
+  };
+  const useVisibleFallback = (page) => {
+    try {
+      if (snapshot?.turns.length && publish(page)) return true;
+    } catch {
+      // Keep a successful manual capture if this automatic capture exceeds the limit.
+    }
+    return last?.page === page && last.manual;
   };
   addEventListener('message', adopt);
 }

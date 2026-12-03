@@ -88,6 +88,7 @@ final class WindowChoice: NSObject {
 struct Composer {
     let choice: WindowChoice
     let editor: AXUIElement
+    var initialFocus: ComposerFocus? = nil
 }
 
 
@@ -98,22 +99,49 @@ func validWindow(_ choice: WindowChoice) -> Bool {
     return (axString(choice.window, kAXTitleAttribute) ?? "Untitled window") == choice.title
 }
 
+private enum WindowWalk { case descend, skipChildren, stop }
+
+/// Visit accessible nodes breadth-first. An interrupted walk cannot prove uniqueness.
+private func walkWindow(_ window: AXUIElement, limit: Int, depthLimit: Int,
+                        visit: (AXUIElement, String) -> WindowWalk) -> Bool {
+    var queue: [(AXUIElement, Int)] = [(window, 0)]
+    let deadline = ContinuousClock.now + .seconds(1)
+    var index = 0
+    while index < queue.count {
+        let (element, depth) = queue[index]
+        index += 1
+        guard ContinuousClock.now < deadline, let role = axString(element, kAXRoleAttribute) else { return false }
+        switch visit(element, role) {
+        case .stop: return false
+        case .skipChildren: continue
+        case .descend: break
+        }
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value) {
+        case .noValue, .attributeUnsupported: continue
+        case .success:
+            guard let children = value as? [AXUIElement] else { return false }
+            if children.isEmpty { continue }
+            guard depth < depthLimit, children.count <= limit - queue.count else { return false }
+            queue.append(contentsOf: children.map { ($0, depth + 1) })
+        default: return false
+        }
+    }
+    return true
+}
+
 /// The window's message box when the app reports no focused element: the text area marked focused,
 /// or else the only writable text area in the window. Ambiguity returns nil. Bounded walk.
 func windowTextArea(in window: AXUIElement) -> AXUIElement? {
-    var queue: [(AXUIElement, Int)] = [(window, 0)], visited = 0
     var focused: [AXUIElement] = [], writable: [AXUIElement] = []
-    while !queue.isEmpty && visited < 4000 {
-        let (element, depth) = queue.removeFirst()
-        visited += 1
-        if axString(element, kAXRoleAttribute) == kAXTextAreaRole, axSettable(element, kAXSelectedTextAttribute) {
+    let complete = walkWindow(window, limit: 4000, depthLimit: 60) { element, role in
+        if role == kAXTextAreaRole, axSettable(element, kAXSelectedTextAttribute) {
             writable.append(element)
             if attribute(element, kAXFocusedAttribute) as? Bool == true { focused.append(element) }
         }
-        if depth < 60, let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
-            queue.append(contentsOf: children.map { ($0, depth + 1) })
-        }
+        return focused.count > 1 ? .stop : .descend
     }
+    guard complete else { return nil }
     if focused.count == 1 { return focused[0] }
     return focused.isEmpty && writable.count == 1 ? writable[0] : nil
 }
@@ -128,7 +156,7 @@ func focusedComposer(_ choice: WindowChoice) -> AXUIElement? { inspectComposer(c
 func inspectComposer(_ choice: WindowChoice) -> (field: AXUIElement?, problem: String) {
     guard AXIsProcessTrusted() else { return (nil, "Accessibility is off") }
     guard validWindow(choice) else { return (nil, "the window closed or changed") }
-    if let field = keyboardComposer(choice), messageBoxProblem(field) == nil { return (field, "") }
+    if let field = keyboardComposer(choice) { return (field, "") }
     guard let field = windowTextArea(in: choice.window) else { return (nil, "click into its message box once") }
     if let problem = messageBoxProblem(field) { return (nil, problem) }
     return (field, "")
@@ -170,19 +198,23 @@ private func focusIsNotTyping(_ choice: WindowChoice) -> Bool {
     return ![kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole, "AXSearchField"].contains(role)
 }
 
-/// Where the app's keyboard focus is (its focused window and element), so an Add can tell that it moved.
-private func appFocus(_ app: NSRunningApplication) -> [AXUIElement?] {
-    let element = AXUIElementCreateApplication(app.processIdentifier)
-    return [axElement(element, kAXFocusedWindowAttribute), axElement(element, kAXFocusedUIElementAttribute)]
-}
+/// Where the app's keyboard focus is, so Add can detect movement during preparation.
+struct ComposerFocus: Equatable {
+    let window: AXUIElement?
+    let editor: AXUIElement?
 
-private func sameFocus(_ lhs: [AXUIElement?], _ rhs: [AXUIElement?]) -> Bool {
-    zip(lhs, rhs).allSatisfy { a, b in
-        switch (a, b) {
-        case (nil, nil): return true
-        case let (a?, b?): return CFEqual(a, b)
-        default: return false
+    init(_ app: NSRunningApplication) {
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        window = axElement(element, kAXFocusedWindowAttribute)
+        editor = axElement(element, kAXFocusedUIElementAttribute)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        func matches(_ a: AXUIElement?, _ b: AXUIElement?) -> Bool {
+            if let b { return same(a, b) }
+            return a == nil
         }
+        return matches(lhs.window, rhs.window) && matches(lhs.editor, rhs.editor)
     }
 }
 
@@ -208,32 +240,25 @@ func targetConversationId(_ text: String) -> String? {
 /// The target's own conversation id, when the window shows a web page that names one in its URL
 /// (Claude for Mac is a web app: its inner AXWebArea carries `AXURL`, e.g. https://claude.ai/epitaxy/local_<uuid>).
 /// Several web areas naming different conversations is ambiguous: no id. Bounded walk, no activation.
-func conversationIdentity(in window: AXUIElement) -> String? { conversationPage(in: window)?.id }
+func conversationIdentity(in window: AXUIElement) -> String? { conversationPage(in: window, includeTitle: false)?.id }
 
 /// The conversation a window shows: its id and, when the page has one, its title (for the picker only).
-func conversationPage(in window: AXUIElement) -> (id: String, title: String?)? {
-    var found: [String: String?] = [:]
-    var queue: [(AXUIElement, Int)] = [(window, 0)], visited = 0
-    let deadline = Date().addingTimeInterval(1) // A slow app reads as unidentified, never as the same conversation.
-    if let document = axString(window, kAXDocumentAttribute), let id = targetConversationId(document) { found[id] = .some(nil) }
-    while !queue.isEmpty && visited < 2000 && Date() < deadline {
-        let (element, depth) = queue.removeFirst()
-        visited += 1
-        if axString(element, kAXRoleAttribute) == "AXWebArea" {
-            let value = attribute(element, kAXURLAttribute)
-            let text = (value as? URL)?.absoluteString ?? value as? String
-            if let text, let id = targetConversationId(text) {
-                let title = axString(element, kAXTitleAttribute).map { safeLabel($0, limit: 60) }
-                found[id] = .some(title?.isEmpty == false ? title : nil)
-            }
-            continue // A web area's page is not searched further; its URL is what names it.
+func conversationPage(in window: AXUIElement, includeTitle: Bool = true) -> (id: String, title: String?)? {
+    var found = axString(window, kAXDocumentAttribute).flatMap(targetConversationId)
+    var title: String?
+    let complete = walkWindow(window, limit: 2000, depthLimit: 12) { element, role in
+        guard role == "AXWebArea" else { return .descend }
+        let value = attribute(element, kAXURLAttribute)
+        let text = (value as? URL)?.absoluteString ?? value as? String
+        if let text, let id = targetConversationId(text) {
+            if let found, found != id { return .stop }
+            found = id
+            if includeTitle { title = axString(element, kAXTitleAttribute).map { safeLabel($0, limit: 60) } }
         }
-        if depth < 12, let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
-            queue.append(contentsOf: children.map { ($0, depth + 1) })
-        }
+        return .skipChildren // Its URL identifies the page.
     }
-    guard found.count == 1, let (id, title) = found.first else { return nil }
-    return (id, title)
+    guard complete, let found else { return nil }
+    return (found, title?.isEmpty == false ? title : nil)
 }
 
 /// Appends at the end of the chosen composer while its app stays in the background.
@@ -242,7 +267,7 @@ func conversationPage(in window: AXUIElement) -> (id: String, title: String?)? {
 func appendToComposer(_ selected: Composer, text: String, operationValid: @escaping () -> Bool,
                       revalidateSource: @escaping (@escaping (Bool) -> Void) -> Void,
                       completion: @escaping (String, AddOutcome) -> Void) {
-    guard operationValid(), !text.isEmpty, text.utf8.count <= maximumTextBytes else {
+    guard !text.isEmpty, text.utf8.count <= maximumTextBytes, operationValid() else {
         completion("The context changed or exceeds the native text limit. Use a context file.", .failed); return
     }
     guard AXIsProcessTrusted(), validWindow(selected.choice) else {
@@ -252,11 +277,11 @@ func appendToComposer(_ selected: Composer, text: String, operationValid: @escap
     // it: nothing is written then. Focus moving onto this very box is not that: web editors take focus
     // when their selection is set. The box is checked again as a message box (writable, not a terminal or
     // code pane), since a kept box can change. Cheap checks only: no walk of the window per check.
-    let focus = appFocus(selected.choice.app)
+    let focus = selected.initialFocus ?? ComposerFocus(selected.choice.app)
     let unchanged = {
-        let now = appFocus(selected.choice.app)
-        let ontoBox = same(now[0], selected.choice.window) && same(now[1], selected.editor)
-        return (sameFocus(now, focus) || ontoBox) && same(axElement(selected.editor, kAXWindowAttribute), selected.choice.window)
+        let now = ComposerFocus(selected.choice.app)
+        let ontoBox = same(now.window, selected.choice.window) && same(now.editor, selected.editor)
+        return (now == focus || ontoBox) && same(axElement(selected.editor, kAXWindowAttribute), selected.choice.window)
             && messageBoxProblem(selected.editor) == nil
     }
     revalidateSource { valid in
@@ -286,20 +311,18 @@ func appendToComposer(_ selected: Composer, text: String, operationValid: @escap
             let range = selectedRange(current)
             // Rich editors (ProseMirror in Claude, for one) end the draft with a paragraph marker the caret
             // cannot pass. Inserting just before that final newline is the same end-of-draft position.
-            let units = Array(old.utf16)
+            let units = old.utf16
             let beforeFinalBreak = units.last == 10 && range.map { $0.location == units.count - 1 && $0.length == 0 } == true
             guard setRange == .success, stillFocused, sameTextUnits(after, old), let range,
                   (range.location == end.location && range.length == end.length) || beforeFinalBreak,
                   operationValid() else {
                 completion("The insertion point or draft changed. Nothing was added; Add again.", .failed); return
             }
-            let head = String(utf16CodeUnits: Array(units[..<range.location]), count: range.location)
-            let tail = String(utf16CodeUnits: Array(units[(range.location + range.length)...]), count: units.count - range.location - range.length)
-            let expected = beforeFinalBreak ? (blank ? text : head + suffix) + tail : combined
+            let expected = beforeFinalBreak ? (blank ? text : String(decoding: units.dropLast(), as: UTF16.self) + suffix) + "\n" : combined
             // An app known to ignore AX writes is pasted into, but only once the caret is at the end, as above.
             if ignoresInsertion(selected.choice.app) {
                 return fallBack(selected, field: current, old: old, blank: blank, text: text, suffix: suffix,
-                                operationValid: operationValid, completion: completion)
+                                operationValid: operationValid, revalidateSource: revalidateSource, completion: completion)
             }
             let result = AXUIElementSetAttributeValue(current, kAXSelectedTextAttribute as CFString, suffix as CFString)
             guard result == .success else {
@@ -308,14 +331,19 @@ func appendToComposer(_ selected: Composer, text: String, operationValid: @escap
             // Web-based editors (Chromium, Electron) apply the write asynchronously; wait for the draft to
             // change before reading it back, for up to two seconds.
             confirmWrite(current, old: old, expected: expected, attempts: 20, rich: beforeFinalBreak) { message, success in
-                guard success == .failed, message == ignoredMessage, operationValid() else { return completion(message, success) }
+                guard success == .failed, message == ignoredMessage else { return completion(message, success) }
                 // Some web editors (Claude's ProseMirror prompt) take no AX text writes at all. Remember the
                 // app only once a paste has reached it: a field that took nothing at all (read-only for a
                 // moment, say) says nothing about the app.
-                fallBack(selected, field: current, old: old, blank: blank, text: text, suffix: suffix,
-                         operationValid: operationValid) { message, outcome in
-                    if outcome != .failed { rememberIgnoresInsertion(selected.choice.app) }
-                    completion(message, outcome)
+                revalidateSource { currentSource in
+                    guard currentSource, operationValid(), unchanged(), sameTextUnits(axString(current, kAXValueAttribute), old) else {
+                        return completion("The source or draft changed. Nothing was added.", .failed)
+                    }
+                    fallBack(selected, field: current, old: old, blank: blank, text: text, suffix: suffix,
+                             operationValid: operationValid, revalidateSource: revalidateSource) { message, outcome in
+                        if outcome != .failed { rememberIgnoresInsertion(selected.choice.app) }
+                        completion(message, outcome)
+                    }
                 }
             }
         }
@@ -345,7 +373,8 @@ func normalizedReadback(_ text: String) -> String {
 /// After an ignored AX write: set the whole value of an empty box, then paste with ⌘V sent to that app
 /// alone. The app is never activated and nothing is sent. Unconfirmed, the text stays on the clipboard.
 private func fallBack(_ selected: Composer, field: AXUIElement, old: String, blank: Bool, text: String, suffix: String,
-                      operationValid: @escaping () -> Bool, completion: @escaping (String, AddOutcome) -> Void) {
+                      operationValid: @escaping () -> Bool, revalidateSource: @escaping (@escaping (Bool) -> Void) -> Void,
+                      completion: @escaping (String, AddOutcome) -> Void) {
     let landed: (String?) -> Bool = { written in
         guard let written, !sameTextUnits(written, old) else { return false }
         return normalizedReadback(written) == normalizedReadback(blank ? text : old + suffix)
@@ -418,7 +447,12 @@ private func fallBack(_ selected: Composer, field: AXUIElement, old: String, bla
         if let written, !sameTextUnits(written, old) {
             return completion("Text was added but reads back differently. Check the draft before retrying.", .unconfirmed)
         }
-        paste()
+        revalidateSource { currentSource in
+            guard currentSource, operationValid() else {
+                return completion("The source changed. Nothing was added.", .failed)
+            }
+            paste()
+        }
     }
 }
 

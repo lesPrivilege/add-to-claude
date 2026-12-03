@@ -84,7 +84,9 @@ import Foundation
         check(otherVersion.copy(page: page, file: "file-1|m2") == nil, "a record of another version is dropped, not migrated")
         try? current.write(to: file)
 
-        try? Data("a,b\nedited\n".utf8).write(to: copy)
+        try? Data("x,y\n".utf8).write(to: copy)
+        check(relaunched.copy(page: page, file: "file-1|m2") == nil, "a previously verified copy can change within the same run")
+        try? current.write(to: file)
         let edited = make()
         edited.load()
         check(edited.copy(page: page, file: "file-1|m2") == nil, "a copy whose bytes changed is downloaded again")
@@ -192,6 +194,31 @@ import Foundation
                   "next New starts after the last added position; skipped turns stay unsent")
             check(next.detail.hasSuffix("5 earlier turns were never added"), "the range says what was never added: \(next.detail)")
             check(!analysis.added.contains("m4") && analysis.added.contains("m5"), "only chosen turns count as added")
+        }
+        do {
+            let latestLog = memoryLog()
+            let all = turns(6) + [TurnInfo(id: "m7", role: "assistant", position: 7, preview: "Follow-up code",
+                                          sha256: hash("m7"), files: [])]
+            let (_, latest) = scope(latestLog, all, target: target, choice: .latest)
+            check(latest.mode == "latest" && latest.turns.map(\.position) == [5, 6, 7] && !latest.everything,
+                  "the latest exchange contains its user message and all following assistant turns")
+            check(latest.note == "latest exchange" && latest.detail.hasPrefix("Turns 5–7 of 7"), "the hand-off and the bar say the same range")
+            add(latestLog, latest.turns, target: target, mode: latest.mode)
+            let (receipt, _) = scope(latestLog, all, target: target)
+            check(receipt.neverAdded == 4 && isAlreadyAdded(latest, analysis: receipt),
+                  "the latest exchange leaves earlier turns unadded and still asks before an exact repeat")
+        }
+        do {
+            let history = memoryLog(), sourceTurns = turns(5), revision = UUID()
+            let analysis = { (destination: TargetIdentity) in
+                history.scopeAnalysis(revision: revision, turns: sourceTurns, source: "S1", target: destination)
+            }
+            check(!analysis(target).newApplicable, "the first capture has no deliveries")
+            add(history, turns(4), target: target)
+            check(analysis(target).newTurns.map(\.position) == [5], "the same capture picks up new receipts immediately")
+            check(!analysis(verified("different")).newApplicable, "each destination sees its own history")
+            history.clear()
+            check(!analysis(target).newApplicable, "clearing history clears the previous result for the same capture")
         }
         // WO: an edited or regenerated turn: its hash differs; it is reported and offered, not re-sent.
         do {

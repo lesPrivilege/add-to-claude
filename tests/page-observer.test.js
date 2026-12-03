@@ -7,7 +7,7 @@ import { importBrowserResponse } from '../src/chatgpt-response.js';
 const page = 'https://chatgpt.com/c/a';
 const endpoint = (id) => `https://chatgpt.com/backend-api/conversation/${id}`;
 const tick = () => new Promise((resolve) => setImmediate(resolve));
-function harness(initialURL = page, { socketSupport = false, timers = globalThis } = {}) {
+function harness(initialURL = page, { socketSupport = false, timers = globalThis, maxBytes } = {}) {
   const messages = [],
     requests = [];
   let observerPort;
@@ -76,7 +76,7 @@ function harness(initialURL = page, { socketSupport = false, timers = globalThis
     clearTimeout: timers.clearTimeout,
     addEventListener() {},
   });
-  vm.runInContext(createPageObserverScript(), context);
+  vm.runInContext(createPageObserverScript({ maxBytes }), context);
   return {
     messages,
     requests,
@@ -533,6 +533,135 @@ test('pages loaded while scrolling up are merged into one complete conversation'
   assert.equal(model.verification.status, 'verified');
 });
 
+test('an over-budget earlier page does not prevent a later admissible merge', async () => {
+  const h = harness(page, { maxBytes: 2100 });
+  const head = 'https://chatgpt.com/backend-api/conversations/a';
+  const earlier = `${head}/messages?before=cursor`;
+  const turn = (id, role, text, time) => ({
+    ...originalMessage(id, role, text),
+    create_time: time,
+  });
+  const send = async (url, packet) => {
+    const pending = h.fetch(url);
+    const body = JSON.stringify(packet);
+    h.reply(h.requests.length - 1, body);
+    assert.equal(await pending, body, 'the site keeps its unmodified response');
+    await tick();
+  };
+  await send(head, {
+    conversation_id: 'a',
+    current_node: 'a2',
+    page_info: { has_previous_page: true },
+    messages: [
+      turn('u2', 'user', 'Later question. '.repeat(34), 3),
+      turn('a2', 'assistant', 'Later answer.', 4),
+    ],
+  });
+  assert.equal(h.messages.at(-1).kind, 'response');
+  await send(earlier, {
+    page_info: { has_previous_page: false },
+    messages: [turn('bad', 'user', 'x'.repeat(1750), 0)],
+  });
+  assert.equal(h.messages.at(-1).kind, 'unavailable');
+  assert.equal(h.messages.at(-1).refetch, true);
+  await send(`${head}/messages?before=oldest`, {
+    page_info: { has_previous_page: false, has_next_page: true },
+    messages: [turn('oldest', 'user', 'An older question.', 0)],
+  });
+  const gapped = h.messages.findLast((value) => value.kind === 'response');
+  assert.equal(
+    importBrowserResponse(gapped.body, gapped).verification.status,
+    'partial',
+    'another cursor cannot close the gap',
+  );
+  await send(earlier, {
+    page_info: { has_previous_page: false },
+    messages: [
+      turn('u1', 'user', 'First question.', 1),
+      turn('a1', 'assistant', 'First answer.', 2),
+    ],
+  });
+  const packet = h.messages.at(-1);
+  assert.equal(packet.responseUrl, head);
+  const model = importBrowserResponse(packet.body, packet);
+  assert.deepEqual(
+    model.turns.map(({ id }) => id),
+    ['oldest', 'u1', 'a1', 'u2', 'a2'],
+  );
+  assert.equal(model.verification.status, 'verified');
+});
+
+test('a superseded older cursor keeps subsequently loaded history partial', async () => {
+  const h = harness();
+  const head = 'https://chatgpt.com/backend-api/conversations/a';
+  const turn = (id, text, create_time) => ({ ...originalMessage(id, 'user', text), create_time });
+  const newest = h.fetch(head);
+  h.reply(
+    0,
+    JSON.stringify({
+      conversation_id: 'a',
+      current_node: 'tail',
+      page_info: { has_previous_page: true },
+      messages: [turn('tail', 'Latest', 3)],
+    }),
+  );
+  await newest;
+  await tick();
+  const middle = h.fetch(`${head}/messages?before=middle`);
+  const oldest = h.fetch(`${head}/messages?before=oldest`);
+  h.reply(
+    2,
+    JSON.stringify({
+      page_info: { has_previous_page: false, has_next_page: true },
+      messages: [turn('first', 'Earliest', 1)],
+    }),
+  );
+  await oldest;
+  await tick();
+  h.reply(
+    1,
+    JSON.stringify({
+      page_info: { has_previous_page: true, has_next_page: true },
+      messages: [turn('middle', 'Middle', 2)],
+    }),
+  );
+  await middle;
+  await tick();
+  const packet = h.messages.findLast((value) => value.kind === 'response');
+  assert.equal(importBrowserResponse(packet.body, packet).verification.status, 'partial');
+});
+
+test('a classic refetch names its own URL after a paged load', async () => {
+  const h = harness();
+  const paged = h.fetch('https://chatgpt.com/backend-api/conversations/a');
+  h.reply(
+    0,
+    JSON.stringify({
+      conversation_id: 'a',
+      current_node: 'u',
+      messages: [originalMessage('u', 'user', 'Paged')],
+    }),
+  );
+  await paged;
+  await tick();
+  const classic = h.request('a');
+  const raw = JSON.stringify(
+    {
+      conversation_id: 'a',
+      current_node: 'u',
+      mapping: { u: { parent: null, message: originalMessage('u', 'user', 'Classic') } },
+    },
+    null,
+    2,
+  );
+  h.reply(1, raw);
+  await classic;
+  await tick();
+  const result = h.messages.at(-1);
+  assert.equal(result.responseUrl, endpoint('a'));
+  assert.equal(result.body, raw);
+});
+
 test('file links are requested with the page session only when the app asks, and never leave the page', async () => {
   const h = harness();
   const pageUrl = 'https://chatgpt.com/c/a';
@@ -603,6 +732,17 @@ test('a queued download resolution cannot run on a different conversation', asyn
   });
   await tick();
   assert.equal(h.requests.length, 1, 'no credentialed file request after leaving its page');
+});
+
+test('a requested file near the end of a large batch receives an outcome', async () => {
+  const h = harness();
+  const files = Array.from({ length: 1001 }, (_, index) => ({ id: `unsupported-${index}` }));
+  h.ask({ kind: 'resolve', pageUrl: page, files });
+  await tick();
+  const settled = h.messages.filter(({ kind }) => kind === 'file-missing');
+  assert.equal(settled.length, 1000);
+  assert.equal(settled.at(-1).id, 'unsupported-999');
+  assert.equal(h.requests.length, 0);
 });
 
 function window_fetch(h, url, headers) {

@@ -35,6 +35,15 @@ function visibleModel(snapshot, turns, original = null) {
       status: 'unverified',
       issues: [
         visibleIssue,
+        ...(snapshot.anchorIsCurrent
+          ? [
+              {
+                code: 'unassigned-conversation',
+                message:
+                  'ChatGPT had not assigned a conversation address when this text was captured.',
+              },
+            ]
+          : []),
         ...(streaming
           ? [
               {

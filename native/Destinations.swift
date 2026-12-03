@@ -16,6 +16,7 @@ struct Discovery {
     let targets: [Target]
     var choices: [String: WindowChoice] = [:]
     var terminals: [String: WindowChoice] = [:]
+    var incompleteApps: Set<String> = []
 }
 
 /// Live windows of regular apps, composers and terminals apart, re-read each time the panel opens. Ids
@@ -23,10 +24,12 @@ struct Discovery {
 final class ComposerRegistry {
     private var choices: [String: WindowChoice] = [:]
     private var terminals: [String: WindowChoice] = [:]
+    private var incompleteApps: Set<String> = []
 
     func apply(_ discovery: Discovery) {
         choices = discovery.choices
         terminals = discovery.terminals
+        incompleteApps = discovery.incompleteApps
     }
 
     static func discover() -> Discovery {
@@ -36,12 +39,17 @@ final class ComposerRegistry {
             $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !isTerminal($0)
         }.sorted { ($0.localizedName ?? "").localizedCaseInsensitiveCompare($1.localizedName ?? "") == .orderedAscending }
         var found: [(String, WindowChoice)] = []
+        var incompleteApps = Set(apps.dropFirst(80).compactMap(\.bundleIdentifier))
         for app in apps.prefix(80) {
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
             // Electron and Chromium apps expose their web text fields only when a client asks for it.
             AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            guard let windows = attribute(axApp, kAXWindowsAttribute) as? [AXUIElement] else { continue }
-            for window in windows.prefix(30) where found.count < 128 {
+            let limit = min(30, 128 - found.count)
+            let windows = attribute(axApp, kAXWindowsAttribute) as? [AXUIElement]
+            if let bundle = app.bundleIdentifier, windows.map({ $0.count > limit }) ?? true {
+                incompleteApps.insert(bundle)
+            }
+            for window in windows?.prefix(limit) ?? [] {
                 if let choice = WindowChoice(app: app, window: window) { found.append((rowId(choice), choice)) }
             }
         }
@@ -58,7 +66,10 @@ final class ComposerRegistry {
             // An app that titles every window with its own name (Claude for Mac) says which
             // conversation it shows only inside its page; use that title to tell windows apart.
             let page = choice.title == choice.app.localizedName ? conversationPage(in: choice.window)?.title : nil
-            let label = page.map { $0.replacingOccurrences(of: #" - Claude( Code)?$"#, with: "", options: .regularExpression) }
+            let label = page.map {
+                let title = $0.replacingOccurrences(of: #" - Claude( Code)?$"#, with: "", options: .regularExpression)
+                return choice.needsIdentityCue ? "\(title) · #\(choice.identityOrdinal)" : title
+            }
                 ?? (choice.title == choice.app.localizedName && !choice.needsIdentityCue ? nil : choice.displayLabel(limit: 60))
             return Target(id: id, app: app, window: label ?? "", icon: choice.app.icon)
         }
@@ -80,7 +91,8 @@ final class ComposerRegistry {
                                               window: choice.displayLabel(limit: 60), icon: app.icon, terminal: true))
             }
         }
-        return Discovery(targets: targets + terminalTargets, choices: choices, terminals: terminals)
+        return Discovery(targets: targets + terminalTargets, choices: choices, terminals: terminals,
+                         incompleteApps: incompleteApps)
     }
 
     /// A row's id: the same window gets the same id in each scan, so an unchanged list is not rebuilt
@@ -102,4 +114,11 @@ final class ComposerRegistry {
     }
 
     func choice(_ id: String) -> WindowChoice? { choices[id] }
+
+    /// A preference from a prior session has an app and title only. Two matches require a choice.
+    func restorableChoice(app: String, title: String) -> WindowChoice? {
+        guard !incompleteApps.contains(app) else { return nil }
+        let matching = choices.values.filter { $0.app.bundleIdentifier == app && $0.title == title }
+        return matching.count == 1 ? matching[0] : nil
+    }
 }

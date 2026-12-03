@@ -113,6 +113,74 @@ import ApplicationServices
         await mutation?.value
         return result
     }
+
+    func handoffWhileWaiting(skipWaiting: Bool) async {
+        let target = await select()
+        _ = await command("deactivate")
+        let defaults = UserDefaults.standard
+        let savedDownload = defaults.object(forKey: Preferences.downloadOnAdd)
+        let savedMode = defaults.object(forKey: Preferences.deliveryMode)
+        defer {
+            defaults.set(savedDownload, forKey: Preferences.downloadOnAdd)
+            defaults.set(savedMode, forKey: Preferences.deliveryMode)
+        }
+        defaults.set(true, forKey: Preferences.downloadOnAdd)
+        defaults.set(DeliveryMode.pasteText.rawValue, forKey: Preferences.deliveryMode)
+        let markdown = "# Synthetic hand-off\n\n- chart.png — download-needed\n"
+        let file = Attachment(key: "chart", id: "file-chart", name: "chart.png", label: "chart.png", turn: 1,
+                              messageId: "turn", line: 2, check: -1)
+        let turn = TurnInfo(id: "turn", role: "user", position: 1, preview: "Synthetic hand-off",
+                            sha256: String(repeating: "a", count: 64), files: [file.key])
+        let captured = Prepared(revision: UUID(), page: "https://chatgpt.com/c/file-wait", markdown: markdown,
+                                title: "Synthetic hand-off", turns: 1, files: 1, verification: "partial", issues: [],
+                                attachments: [file], verifiedWithFiles: false, turnList: [turn])
+        let bar = HandoffBar()
+        let log = DeliveryLog(file: nil, remember: { false }, retentionDays: { 30 })
+        bar.log = log
+        bar.isCurrent = { $0.revision == captured.revision }
+        var reply: ((String?) -> Void)?
+        bar.downloadFiles = { keys, done in
+            self.check(keys == [file.key], "Add asks for the selected attachment")
+            reply = done
+        }
+        let view = bar.view
+        bar.show(.ready(captured))
+        bar.select(target.choice)
+        func button(in view: NSView, matching: (NSButton) -> Bool) -> NSButton? {
+            if let control = view as? NSButton, matching(control) { return control }
+            for child in view.subviews { if let control = button(in: child, matching: matching) { return control } }
+            return nil
+        }
+        for _ in 0..<20 where bar.target == nil { await pause() }
+        let add = button(in: view) { $0.title.hasPrefix("Add to ") }
+        check(add?.isEnabled == true, "Add is enabled for the synthetic window")
+        add?.performClick(nil)
+        for _ in 0..<20 where reply == nil { await pause() }
+        let useFiles = button(in: view) { $0.title == "Add with Existing Files" }
+        check(reply != nil && useFiles != nil, "Add exposes a choice while the fixture holds its download response")
+        let before = await command("snapshot")
+        check(before["A"] == "Synthetic draft A.", "the draft is untouched while Add is waiting")
+        let start = Date()
+        if skipWaiting {
+            useFiles?.performClick(nil)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { reply?("The synthetic response arrived.") }
+        }
+        for _ in 0..<30 where log.records.first?.state != .composerInserted { await pause() }
+        let drafts = await command("snapshot")
+        let expected = "Synthetic draft A.\n\n" + markdown
+        check(exact(drafts["A"], expected) && drafts["B"] == "Synthetic draft B.", skipWaiting
+              ? "Add writes the file reference into the selected draft before the download returns"
+              : "the normal callback also writes into the selected draft only")
+        if let receipt = log.records.first, receipt.state == .composerInserted {
+            let choice = skipWaiting ? "Add with Existing Files" : "wait for a delayed file callback"
+            print("TIMING: synthetic \(choice) to confirmed draft \(Int(receipt.updatedAt.timeIntervalSince(start) * 1000)) ms")
+        }
+        reply?("The synthetic download finished later.")
+        let after = await command("snapshot")
+        check(log.records.count == 1 && log.records.first?.state == .composerInserted && exact(after["A"], expected),
+              "the late file callback cannot insert a second time or change the receipt")
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard AXIsProcessTrusted() else {
             end(2, "NOT RUN: this test runner lacks Accessibility access; no permission was requested."); return
@@ -202,6 +270,17 @@ import ApplicationServices
         result = await append(selected, during: { _ = await self.command("focus", window: "B", focus: true) })
         drafts = await command("snapshot")
         check(!result.1 && drafts["A"] == "Synthetic draft A." && drafts["B"] == "Synthetic draft B.", "focus change rejects both writes")
+
+        selected = await select()
+        let preparedEditor = Composer(choice: selected.choice, editor: selected.editor, initialFocus: ComposerFocus(selected.choice.app))
+        _ = await command("focus", window: "B", focus: true)
+        result = await append(preparedEditor)
+        drafts = await command("snapshot")
+        check(!result.1 && drafts["A"] == "Synthetic draft A." && drafts["B"] == "Synthetic draft B.",
+              "a prepared editor refuses focus changes that happened before insertion started")
+
+        await handoffWhileWaiting(skipWaiting: true)
+        await handoffWhileWaiting(skipWaiting: false)
 
         selected = await select()
         result = await append(selected, during: { _ = await self.command("replace", focus: true) })

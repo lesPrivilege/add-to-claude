@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 // What was added where, and which turns Add offers next. Pure logic plus a small JSON file; no UI.
 // The log holds ids, positions, hashes, states, times and target ids. Never message text.
@@ -80,10 +81,11 @@ func isSHA256(_ text: String) -> Bool {
 /// The ChatGPT conversation id in a page URL (`/c/<id>` or `/g/<gpt>/c/<id>`), or nil for a new chat.
 func sourceConversationId(_ page: String) -> String? {
     guard let url = URL(string: page), url.scheme == "https", ["chatgpt.com", "chat.openai.com"].contains(url.host ?? ""),
-          let match = url.path.range(of: #"^/(?:g/[A-Za-z0-9_-]{1,200}/)?c/[A-Za-z0-9_-]{1,200}/?$"#, options: .regularExpression)
+          url.user == nil, url.password == nil, url.port == nil || url.port == 443
     else { return nil }
-    let path = url.path[match].split(separator: "/")
-    return path.last.map(String.init)
+    let path = url.path(percentEncoded: true)
+    guard path.range(of: #"^/(?:g/[A-Za-z0-9_-]{1,200}/)?c/[A-Za-z0-9_-]{1,200}/?$"#, options: .regularExpression) != nil else { return nil }
+    return path.split(separator: "/").last.map(String.init)
 }
 
 /// The Settings keys for history: "Remember what was added" (default on) and how many days to keep it.
@@ -106,7 +108,18 @@ final class DeliveryLog {
             .appendingPathComponent("add-to-claude", isDirectory: true).appendingPathComponent("delivery-log.json")
     }
 
-    private(set) var records: [DeliveryRecord] = []
+    private(set) var records: [DeliveryRecord] = [] { didSet { scopeCache = nil } }
+    private var scopeCache: (revision: UUID, source: String?, target: TargetIdentity?, analysis: ScopeAnalysis)?
+
+    /// Bar redraws can reuse an analysis until the capture, destination, or delivery log changes.
+    func scopeAnalysis(revision: UUID, turns: [TurnInfo], source: String?, target: TargetIdentity?) -> ScopeAnalysis {
+        if let cached = scopeCache, cached.revision == revision, cached.source == source, cached.target == target {
+            return cached.analysis
+        }
+        let analysis = analyzeScope(turns: turns, source: source, target: target, records: records)
+        scopeCache = (revision, source, target, analysis)
+        return analysis
+    }
     let file: URL?
     private let remember: () -> Bool
     private let retentionDays: () -> Int
@@ -231,8 +244,24 @@ final class SavedFiles {
     private let now: () -> Date
     private let hash: (URL) -> String?
     private var copies: [String: Copy] = [:]
-    /// Copies whose bytes were checked against their hash in this run.
-    private var checked = Set<String>()
+    private struct FileVersion: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        init?(_ path: String) {
+            var info = stat()
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanoseconds = info.st_ctimespec.tv_nsec
+        }
+    }
+    private var checked: [String: FileVersion] = [:]
 
     init(file: URL?, remember: @escaping () -> Bool, retentionDays: @escaping () -> Int,
          now: @escaping () -> Date = Date.init, hash: @escaping (URL) -> String?) {
@@ -258,13 +287,15 @@ final class SavedFiles {
         let key = Self.key(page, file)
         guard let copy = copies[key] else { return nil }
         let path = URL(fileURLWithPath: copy.path)
-        if !checked.contains(key) {
-            guard hash(path) == copy.sha256 else {
+        let version = FileVersion(copy.path)
+        if version == nil || checked[key] != version {
+            guard let version, hash(path) == copy.sha256, FileVersion(copy.path) == version else {
                 copies[key] = nil
+                checked[key] = nil
                 save()
                 return nil
             }
-            checked.insert(key)
+            checked[key] = version
         }
         return (path, copy.sha256)
     }
@@ -272,9 +303,10 @@ final class SavedFiles {
     func saved(page: String, file: String, path: URL, sha256: String) {
         let key = Self.key(page, file)
         copies[key] = Copy(page: page, file: file, path: path.path, sha256: sha256, savedAt: now())
-        checked.insert(key)
+        checked[key] = nil
         if copies.count > Self.maximum, let oldest = copies.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
             copies[oldest] = nil
+            checked[oldest] = nil
         }
         save()
     }
@@ -282,6 +314,7 @@ final class SavedFiles {
     func prune() {
         let cutoff = now().addingTimeInterval(-Double(max(1, retentionDays())) * 86400)
         copies = copies.filter { $0.value.savedAt >= cutoff }
+        checked = checked.filter { copies[$0.key] != nil }
         save()
     }
 
@@ -342,7 +375,7 @@ private extension JSONDecoder {
 /// What the user picked in the scope menu. Never saved: it is reset after each Add and whenever the
 /// source conversation or the target changes.
 enum ScopeChoice: Equatable {
-    case auto, all, new, newAndChanged
+    case auto, all, latest, new, newAndChanged
     /// Turn ids, in source order.
     case chosen([String])
     /// The last batch, once more, after "Add again?".
@@ -382,8 +415,12 @@ func analyzeScope(turns: [TurnInfo], source: String?, target: TargetIdentity?, r
     let present = turns.filter { addedHash[$0.id] != nil }
     let cursor = present.map(\.position).max()
     let added = Set(present.filter { addedHash[$0.id] == $0.sha256 }.map(\.id))
-    let last = inserted.last.map { record in
-        record.messages.compactMap { message in turns.first { $0.id == message.id && $0.sha256 == message.contentSha256 } }
+    let last = inserted.last.map { record -> [TurnInfo] in
+        let byID = Dictionary(turns.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return record.messages.compactMap { message in
+            guard let turn = byID[message.id], turn.sha256 == message.contentSha256 else { return nil }
+            return turn
+        }
     } ?? []
     guard let cursor else {
         return ScopeAnalysis(newApplicable: false, newTurns: turns, changedTurns: [], neverAdded: 0, added: added, lastBatch: last)
@@ -398,7 +435,7 @@ func analyzeScope(turns: [TurnInfo], source: String?, target: TargetIdentity?, r
 
 /// A scope choice made concrete: which turns, the note for the hand-off text, and what the bar says.
 struct ResolvedScope: Equatable {
-    /// What the receipt calls it: all, new, new_and_changed, chosen or again.
+    /// What the receipt calls it: all, latest, new, new_and_changed, chosen or again.
     let mode: String
     let turns: [TurnInfo]
     /// The scope line's note in the hand-off text (see SCOPE_NOTES in src/projection.js).
@@ -438,6 +475,12 @@ func resolveScope(_ choice: ScopeChoice, turns: [TurnInfo], analysis: ScopeAnaly
     case .all:
         return ResolvedScope(mode: "all", turns: turns, note: "", everything: true, label: "All · \(total)",
                              detail: "All \(total) turn\(total == 1 ? "" : "s")", automatic: automatic)
+    case .latest:
+        let start = turns.lastIndex { $0.role == "user" } ?? max(0, total - 1)
+        let chosen = Array(turns[start...])
+        return ResolvedScope(mode: "latest", turns: chosen, note: "latest exchange", everything: start == 0 && total > 0,
+                             label: "Latest · \(chosen.count)", detail: turnsText(chosen.map(\.position), of: total) + " · latest exchange",
+                             automatic: false)
     case .chosen(let ids):
         let set = Set(ids)
         let chosen = turns.filter { set.contains($0.id) }

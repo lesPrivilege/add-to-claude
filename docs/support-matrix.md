@@ -1,5 +1,52 @@
 # Support matrix
 
+## Continue while files download (2026-12-03)
+
+**Add with Existing Files** becomes available after an Add starts waiting for attachments. It uses saved copies and retains pending attachments as references. Already requested downloads can finish separately. Their callbacks cannot write to the draft a second time or take over the Add status.
+
+The macOS Accessibility fixture used the AppKit bar and two synthetic windows with the same title. From the attachment-wait state to confirmed readback, three local runs took **4–11 ms** when using existing files and **3,115–3,121 ms** when the fixture supplied a callback after a deliberately injected 3-second delay. Both paths wrote the same context to the selected draft, preserved its existing text, left the other draft alone, and recorded one confirmed receipt. The timings isolate bypassing the attachment wait. They exclude the initial capture and target lookup and don't measure a real download.
+
+The bar tests covered abandoning an attachment wait on source change or Accessibility revocation and preserving the continue action when another task reports completion. An Accessibility test also moved focus after the editor was prepared and checked both drafts stayed untouched. Initial target discovery now runs off the main thread. The final write still checks source, destination and focus.
+
+- `npm test` passed 159, headless Chromium passed 25, and native checks passed 140 delivery, 100 WKWebView, 113 bar and 82 Accessibility.
+- Independent review inspected the attachment callback race and the 380 pt light and dark renders. The local app passed deep, strict signature verification with `add-to-claude Local`.
+- Actual ChatGPT attachment latency, real external editors and VoiceOver were not exercised.
+
+## Visible capture and flexible hand-off (2026-12-03)
+
+- **Capture.** A user can prepare visible text while a reply is running. Chromium checked that the capture is unverified, leaves the draft and network alone, rejects rows carried over during navigation, stays current when the same DOM result arrives later, and gives way to a new network result. WKWebView exercised the bar action and verified the captured text and unsent draft.
+- **Hand-off.** Native fixtures checked that Latest exchange includes the newest prompt and following assistant turns, preserves the unadded earlier turns, and still asks before repeating the same hand-off. The AppKit menu check exercised the one-time file option and its reset on target changes. A live hand-off using the option has yet to be checked.
+- **Verification.** `npm test` passed 159 checks and `npm run test:browser` passed 25 in headless Chromium. `npm run test:native` passed 140 delivery, 100 WKWebView, 107 bar and 65 Accessibility checks against synthetic app windows. The development app passed deep, strict signature verification with `add-to-claude Local`. Independent review reproduced and rechecked the identical automatic capture and target-change cases, and examined six light and dark AppKit renders at 380 and 480 pt.
+
+The optimized Swift scope benchmark uses synthetic turns and a previous full delivery receipt. Results are medians of 21 queries after three warm-ups, compared with the start of this pass. A cached query covers the same capture, destination and receipt log. It measures scope analysis only.
+
+| Scope analysis                               |   Before |    After |
+| -------------------------------------------- | -------: | -------: |
+| Fresh query for 5,000 turns                  | 53.55 ms |  2.43 ms |
+| Repeat query for the same 5,000-turn capture | 52.45 ms | <0.01 ms |
+
+The Node bridge benchmark compares the initial long-conversation worktree with this pass, including the preceding compiler cleanup. Response processing through `ready` and diagnostics on 2,400 synthetic turns took 179.46 ms before and 103.09 ms after, with matching Markdown and diagnostics digests. The compared digests exclude the new turn-index metadata, which has its own bridge and native fixtures. Run `node scripts/benchmark-handoff.js /path/to/baseline` for the JavaScript comparison. For the Swift comparison, compile `scripts/benchmark-scope.swift` with each version of `native/Delivery.swift` and `native/Composer.swift` using `swiftc -O -parse-as-library`, adding `-D REUSE_SCOPE_CACHE` for the cached version.
+
+The synthetic results establish no end-to-end improvement for a signed-in session or external composer. Live downloads, VoiceOver and a real-account capture followed by delivery remain open.
+
+## Long-conversation hand-off (2026-12-03)
+
+The Node benchmark uses synthetic content on the local Mac. Each row is the median of nine timed runs after three warm-ups. All five output SHA-256 digests matched the baseline at `5865e88`. Run `node scripts/benchmark-handoff.js /path/to/baseline` from this checkout.
+
+| Measurement                                                         |      Before |    After | Speedup |
+| ------------------------------------------------------------------- | ----------: | -------: | ------: |
+| Select a subset of 5,000 turns with 5,000 content checks            | 1,086.83 ms |  2.34 ms | 465.25× |
+| Build the complete hand-off payload for the same subset             | 1,160.44 ms |  6.46 ms | 179.67× |
+| Build the hand-off for the newest six of 5,000 turns without checks |     2.04 ms |  1.96 ms |   1.04× |
+| Project a complete 5,000-turn conversation without checks           |    23.21 ms | 20.78 ms |   1.12× |
+| Read a synthetic document containing 12,000 unclosed SVG examples   |   683.77 ms |  5.92 ms | 115.48× |
+
+`npm test` passed 157 tests. `npm run test:browser` passed 22 with local headless Chromium. `npm run test:native` passed 129 delivery, 96 WKWebView, 105 bar and 65 Accessibility checks against synthetic windows. The native regression cases cover changed files, reentrant download batches, bridge duplication and a stale Add Again confirmation.
+
+Independent review exercised 500 deterministic baseline comparisons for scope and markup, reproduced and checked the fixes for a large SVG, a same-name symlink and bounded Accessibility traversal, and inspected light and dark AppKit renders at 380 and 480 pt. The rendered bar kept the counts, scope and actions readable and removed an obsolete repeat confirmation when the source changed.
+
+The local development build was signed with `add-to-claude Local` and passed deep, strict signature verification. The signed-in ChatGPT flow, real external composers and terminals, VoiceOver, and end-to-end latency and memory on live data were not run. Production source size and the remaining design work are recorded in the [architecture review](architecture-review.md).
+
 ## Retry Capture
 
 `npm test` passed 152 checks, `npm run test:browser` passed 22 in headless Chromium, and `npm run test:native` passed 128 delivery, 92 WKWebView, 77 bar and 65 Accessibility checks. A synthetic WKWebView fixture recovered through the button once the reply settled and preserved the draft. Chromium checked that retry issued no extra requests and preserved the final network branch and conversation identity.

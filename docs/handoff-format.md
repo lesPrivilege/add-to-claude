@@ -71,7 +71,7 @@ Preview, Copy, Save and Add can append an optional **Selected files** section. I
   - `Turns A–B of M`
   - `Selected turns: 3, 5–9 of M`
 
-  It may be followed by `·` and one note: `new since last add`, `new and changed since last add`, `chosen` or `added again`.
+  It may be followed by `·` and one note: `new since last add`, `new and changed since last add`, `latest exchange`, `chosen` or `added again`.
 
 - **Comments.** HTML comments carry locators: where in the source each turn came from, and the selected branch. They are kept for provenance and do not render. `--` inside them is written `- -`.
 - **Content checks.** Each distinct check once, in the order first raised. A check is a sentence for a person, not a code. Once every file a "download this file" check was about has a local copy, the app removes that check, and the heading too if nothing else is left.

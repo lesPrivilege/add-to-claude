@@ -46,7 +46,7 @@ const original = {
   ],
 };
 
-async function open(page, html) {
+async function open(page, html, initialURL = url) {
   const requests = [];
   await page.addInitScript({
     content: `
@@ -65,10 +65,200 @@ async function open(page, html) {
         })
       : route.fulfill({ json: original });
   });
-  await page.goto(url);
+  await page.goto(initialURL);
   const current = () => page.evaluate(() => handoffs.findLast((item) => item.kind === 'ready'));
   return { current, requests };
 }
+
+for (const path of ['/', '/g/g-synthetic']) {
+  test(`capture a first reply on ${path} before ChatGPT assigns its conversation address`, async ({
+    page,
+  }) => {
+    const root = new URL(path, url).href;
+    const { current, requests } = await open(
+      page,
+      `${user}${answer('First reply so far')}<button data-testid="stop-button">Stop</button><textarea>Unsent draft</textarea>`,
+      root,
+    );
+    expect(await current()).toBeUndefined();
+    expect(await page.evaluate((source) => addToClaudeCaptureVisible(source), root)).toBe(true);
+    const first = await current();
+    expect(first).toMatchObject({
+      page: root,
+      verification: 'unverified',
+      capture: 'visible',
+      turns: 2,
+    });
+    expect(first.provisional).toMatch(/^[a-f\d-]{36}$/u);
+    expect(first.checks['unassigned-conversation']).toBe(1);
+    const projected = await page.evaluate(
+      ({ page, provisional, turnList }) =>
+        addToClaudeProject(page, [turnList[1]], 'latest exchange', provisional),
+      first,
+    );
+    expect(projected.markdown).toContain('First reply so far');
+    expect(projected.markdown).not.toContain('Synthetic question');
+    await expect(page.locator('textarea')).toHaveValue('Unsent draft');
+    expect(requests).toEqual([root]);
+
+    const checked = await page.evaluate(({ page, provisional, turnList }) => {
+      const before = addToClaudeCheckProvisional(page, provisional);
+      document.querySelector('main').innerHTML = document.querySelector('main').innerHTML;
+      const stale = addToClaudeCheckProvisional(page, provisional);
+      const recaptured = addToClaudeCaptureVisible(page);
+      return {
+        before,
+        stale,
+        recaptured,
+        projection: addToClaudeProject(page, [turnList[1]], 'latest exchange', provisional),
+      };
+    }, first);
+    expect(checked).toEqual({
+      before: true,
+      stale: false,
+      recaptured: true,
+      projection: { error: 'The conversation changed.' },
+    });
+    const newer = await current();
+    expect(newer.provisional).not.toBe(first.provisional);
+    await page.evaluate(() => history.pushState(null, '', '/c/assigned'));
+    expect(
+      await page.evaluate(
+        ({ page, provisional }) => addToClaudeCheckProvisional(page, provisional),
+        newer,
+      ),
+    ).toBe(false);
+    expect(
+      await page.evaluate(
+        (token) =>
+          handoffs.filter(
+            (message) => message.kind === 'visible-invalidated' && message.provisional === token,
+          ).length,
+        newer.provisional,
+      ),
+    ).toBe(1);
+  });
+}
+
+test('an unassigned capture needs a recognized chat route and a stable first prompt', async ({
+  page,
+}) => {
+  await open(
+    page,
+    `<div data-message-author-role="user">Prompt without an identity</div>${answer('Unassigned')}`,
+    'https://chatgpt.com/',
+  );
+  expect(await page.evaluate(() => addToClaudeCaptureVisible(location.href))).toBe(false);
+  await page.goto('https://chatgpt.com/share/example');
+  await page.evaluate(
+    (html) => {
+      document.querySelector('main').innerHTML = html;
+    },
+    `${user}${answer('Shared')}`,
+  );
+  expect(await page.evaluate(() => addToClaudeCaptureVisible(location.href))).toBe(false);
+});
+
+for (const position of ['afterbegin', 'beforeend']) {
+  test(`an overlapping second prompt ${position} invalidates the unassigned snapshot`, async ({
+    page,
+  }) => {
+    const root = 'https://chatgpt.com/';
+    const { current } = await open(page, `${user}${answer('First')}`, root);
+    expect(await page.evaluate(() => addToClaudeCaptureVisible(location.href))).toBe(true);
+    const first = await current();
+    const result = await page.evaluate(
+      ({ position, first }) => {
+        document
+          .querySelector('main')
+          .insertAdjacentHTML(
+            position,
+            '<div data-message-author-role="user" data-message-id="other">Another prompt</div>',
+          );
+        return {
+          valid: addToClaudeCheckProvisional(first.page, first.provisional),
+          captured: addToClaudeCaptureVisible(first.page),
+        };
+      },
+      { position, first },
+    );
+    expect(result).toEqual({ valid: false, captured: false });
+  });
+}
+
+test('an explicit visible capture is usable during a reply and leaves the page alone', async ({
+  page,
+}) => {
+  const { current, requests } = await open(
+    page,
+    `${user}${answer('Draft <strong>reply</strong> as rendered')}
+      <button data-testid="stop-button">Stop</button><textarea>Unsent draft</textarea>`,
+  );
+  await page.waitForTimeout(500);
+  expect(await current()).toBeUndefined();
+
+  expect(await page.evaluate((source) => addToClaudeCaptureVisible(source), url)).toBe(true);
+  const snapshot = await current();
+  expect(snapshot).toMatchObject({
+    page: url,
+    capture: 'visible',
+    verification: 'unverified',
+    turns: 2,
+  });
+  expect(snapshot.checks['visible-reply-streaming']).toBe(1);
+  expect(snapshot.markdown).toContain('Draft **reply** as rendered');
+  const chosen = await page.evaluate(
+    ({ source, turns }) => addToClaudeProject(source, [turns[1]], 'latest exchange'),
+    {
+      source: url,
+      turns: snapshot.turnList,
+    },
+  );
+  expect(chosen.markdown).toContain('Turn 2 of 2 · latest exchange');
+  expect(chosen.markdown).not.toContain('Synthetic question');
+  await expect(page.locator('textarea')).toHaveValue('Unsent draft');
+  expect(requests).toEqual([url]);
+
+  await page.evaluate(async () => {
+    document.querySelector('[data-testid="stop-button"]').remove();
+    document.querySelector('[data-message-id="a"]').textContent = 'Original answer';
+    await fetch('/backend-api/conversations/visible');
+  });
+  await expect.poll(async () => (await current())?.capture).toBeUndefined();
+  await expect.poll(async () => (await current())?.markdown).toContain('Original **answer**');
+});
+
+test('an explicit visible capture refuses rows left behind by navigation', async ({ page }) => {
+  const { current } = await open(page, `${user}${answer('Outgoing reply')}`);
+  await expect.poll(async () => (await current())?.turns).toBe(2);
+  const result = await page.evaluate(() => {
+    history.pushState(null, '', '/c/incoming');
+    return addToClaudeCaptureVisible(location.origin + location.pathname);
+  });
+  expect(result).toBe(false);
+  expect(
+    await page.evaluate(() =>
+      handoffs.some((item) => item.kind === 'ready' && item.page.endsWith('/incoming')),
+    ),
+  ).toBe(false);
+});
+
+test('the same automatic DOM read keeps a snapshot the user just selected', async ({ page }) => {
+  const { current } = await open(page, '');
+  const captured = await page.evaluate(
+    (html) => {
+      document.querySelector('main').innerHTML = html;
+      return addToClaudeCaptureVisible(location.origin + location.pathname);
+    },
+    `${user}${answer('Stable rendered result')}`,
+  );
+  expect(captured).toBe(true);
+  await page.waitForTimeout(600);
+  expect(await current()).toMatchObject({ capture: 'visible', verification: 'unverified' });
+  expect(await page.evaluate(() => handoffs.filter((item) => item.kind === 'ready').length)).toBe(
+    1,
+  );
+});
 
 test('a reopened page with no conversation response captures visible content, links and a streaming image', async ({
   page,

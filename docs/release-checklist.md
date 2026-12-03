@@ -18,6 +18,12 @@ A release goes out only when each line is checked or carries an explicit owner d
 
 For 0.8.1, the owner accepted one signed-in visual run for the prerelease. A subsequent upgrade from 0.8.0 used the published feed, the scheduled Sparkle check and installation on quit. The upgrade retained macOS Accessibility approval. The real-account gaps, build 17 checks and installed-bundle verification are recorded in the [support matrix](support-matrix.md#081-prerelease).
 
+The 2026-12-03 hand-off development build passed the three synthetic suites and independent review of the changed paths. The [benchmark evidence](support-matrix.md#long-conversation-hand-off-2026-12-03) covers compiler operations and the AppKit review covers synthetic windows. Real-account acceptance, real-client delivery and update testing remain open for release.
+
+The [visible capture and flexible hand-off run](support-matrix.md#visible-capture-and-flexible-hand-off-2026-12-03) adds synthetic evidence for capture during a reply, scope selection and temporary file handling. On the candidate, use Capture Visible during a live reply, hand off Latest exchange with Use Existing Files for This Add, then verify the saved references and the final capture when the reply finishes.
+
+In the live file-wait check, start an Add with a pending attachment and use **Add with Existing Files** from the status row. Verify the chosen draft receives the text once with the pending attachment recorded as a reference. Let the download finish and check that the earlier draft stays as written. Repeat while changing the source or target during the wait and check that Add stops before writing.
+
 ## On the owner's Mac
 
 Use throwaway conversations. Mark each line PASS, FAIL, BLOCKED or NOT RUN. Items with no owner result for 0.6.0 are marked ◦.

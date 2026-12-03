@@ -1,10 +1,17 @@
 /** Original data from the selected page's own response. No requests or credentials. */
-import { importConversation } from './import.js';
-import { LIMITS, validateConversation } from './model.js';
+import { readExport } from './export-graph.js';
+import { importBranch } from './import.js';
+import { LIMITS } from './model.js';
 import { toMappingConversation } from './paged-conversation.js';
 
 const encoder = new TextEncoder();
 const hosts = new Set(['chatgpt.com', 'chat.openai.com']);
+const isChatGPT = (url) =>
+  url.protocol === 'https:' &&
+  hosts.has(url.hostname) &&
+  !url.port &&
+  !url.username &&
+  !url.password;
 
 export function originalSource(value) {
   let url;
@@ -16,14 +23,7 @@ export function originalSource(value) {
   const match = /^\/(?:g\/[A-Za-z0-9_-]{1,200}\/)?c\/([A-Za-z0-9_-]{1,200})\/?$/u.exec(
     url.pathname,
   );
-  if (
-    url.protocol !== 'https:' ||
-    !hosts.has(url.hostname) ||
-    url.port ||
-    url.username ||
-    url.password ||
-    !match
-  )
+  if (!isChatGPT(url) || !match)
     throw new TypeError(
       'Original messages require an open ChatGPT conversation, not a shared-page preview.',
     );
@@ -32,6 +32,14 @@ export function originalSource(value) {
     pageUrl: `${url.origin}${url.pathname}`,
     responseUrl: `${url.origin}/backend-api/conversation/${match[1]}`,
   };
+}
+
+/** The landing route can supply an explicit DOM snapshot before ChatGPT assigns a conversation id. */
+export function unassignedSource(value) {
+  const url = new URL(value);
+  if (!isChatGPT(url) || !/^\/(?:g\/[A-Za-z0-9_-]{1,200}\/?){0,1}$/u.test(url.pathname))
+    return null;
+  return { id: 'unsaved', pageUrl: url.origin + url.pathname };
 }
 
 export function isSelectedResponse(value, pageUrl) {
@@ -51,7 +59,7 @@ export function isSelectedResponse(value, pageUrl) {
   }
 }
 
-export function importBrowserResponse(body, { pageUrl, responseUrl, capturedAt, method = 'GET' }) {
+export function readBrowserResponse(body, { pageUrl, responseUrl, capturedAt, method = 'GET' }) {
   const selected = originalSource(pageUrl);
   const origin = new URL(pageUrl).origin;
   if (
@@ -95,11 +103,10 @@ export function importBrowserResponse(body, { pageUrl, responseUrl, capturedAt, 
     throw new TypeError('The response conversation ID does not match the selected page.');
   if (typeof raw.current_node !== 'string' || !raw.current_node)
     throw new TypeError('The response does not identify the currently selected branch.');
-  const model = importConversation(raw, selected.id);
   const location = stream ? 'observed-stream.conversation' : 'response';
-  const relocate = (value) => value.replace(/^conversations\[0\]/u, location);
-  model.source = {
-    ...model.source,
+  const [conversation] = readExport(raw);
+  const source = {
+    id: selected.id,
     type: 'chatgpt-response',
     url: selected.pageUrl,
     locator: location,
@@ -118,58 +125,44 @@ export function importBrowserResponse(body, { pageUrl, responseUrl, capturedAt, 
         : {}),
     },
   };
-  for (const turn of model.turns) {
-    turn.sourceLocators = turn.sourceLocators.map(relocate);
-    for (const citation of turn.citations)
-      citation.sourceLocator = relocate(citation.sourceLocator);
-  }
-  for (const attachment of model.attachments)
-    attachment.sourceLocator = relocate(attachment.sourceLocator);
-  for (const issue of model.verification.issues)
-    if (issue.sourceLocator) issue.sourceLocator = relocate(issue.sourceLocator);
-  if (raw.has_more === true || raw.is_truncated === true || raw.next_cursor != null) {
-    model.verification.status = 'partial';
-    model.verification.issues.push({
+  const issues = [];
+  if (raw.has_more === true || raw.is_truncated === true || raw.next_cursor != null)
+    issues.push({
       code: 'response-incomplete',
       message:
         'The page reports more conversation data. This response is not the complete selected branch.',
       sourceLocator: 'response',
     });
-  }
-  if (raw.page_info?.has_previous_page === true) {
-    model.verification.status = 'partial';
-    model.verification.issues.push({
+  if (raw.page_info?.has_previous_page === true)
+    issues.push({
       code: 'earlier-turns-unloaded',
       message:
         'Earlier turns were not loaded by the page. Scroll to the top of the conversation, then Add again.',
       sourceLocator: 'response.page_info',
     });
-  }
-  if (stream?.coverage === 'partial-history') {
-    model.verification.status = 'partial';
-    model.verification.issues.push({
+  if (stream?.coverage === 'partial-history')
+    issues.push({
       code: 'history-unobserved',
       message: 'Only this exchange was observed. Earlier conversation history was not available.',
       sourceLocator: location,
     });
-  }
-  if (stream?.socket) {
-    model.verification.status = 'partial';
-    model.verification.issues.push({
+  if (stream?.socket)
+    issues.push({
       code: 'socket-replay-unverified',
       message:
         'WebSocket text was observed, but complete replay coverage is unverified. A terminal event alone cannot prove all messages were received.',
       sourceLocator: location,
     });
-  }
-  if (stream && !stream.streamCompleted) {
-    model.verification.status = 'partial';
-    model.verification.issues.push({
+  if (stream && !stream.streamCompleted)
+    issues.push({
       code: 'stream-incomplete',
       message:
         'The live answer has not been confirmed complete. Review the source before handing off.',
       sourceLocator: location,
     });
-  }
-  return validateConversation(model);
+  return { conversation, model: importBranch(conversation, source, undefined, issues) };
+}
+
+export function importBrowserResponse(body, evidence) {
+  return readBrowserResponse(body, evidence).model;
 }

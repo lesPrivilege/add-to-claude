@@ -6,7 +6,7 @@ import OSLog
 /// file names or paths, so the record cannot become a second copy of a conversation.
 struct HandoffTrace {
     enum Stage: String {
-        case started, projected, filesFetched = "files", insertAttempted = "insert", inserted, unconfirmed, failed, confirmedByUser = "confirmed", declinedByUser = "declined"
+        case started, targetChecked, projected, filesFetched = "files", filesSkipped, insertAttempted = "insert", inserted, unconfirmed, failed, confirmedByUser = "confirmed", declinedByUser = "declined"
     }
 
     static let subsystem = "io.lesprivilege.add-to-claude"

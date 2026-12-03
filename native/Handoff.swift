@@ -4,33 +4,41 @@ import ApplicationServices
 /// The strip under the chat: what will be handed off, to which window, and Add.
 final class HandoffBar: NSViewController {
     var retryCapture: (String) -> Void = { _ in }
+    var captureVisible: (String, @escaping (Bool) -> Void) -> Void = { _, done in done(false) }
     /// Whether this exact preparation is still what the page shows. Checked again just before writing.
     var isCurrent: (Prepared) -> Bool = { _ in false }
+    var checkProvisional: (Prepared, @escaping (Bool) -> Void) -> Void = { _, done in done(false) }
     /// The Markdown with each saved file's line pointing at its local copy (relative when co-located with
     /// a hand-off file folder), and a note on how many.
-    var withFiles: (Prepared, URL?) -> (String, String) = { prepared, _ in (prepared.markdown, "") }
+    var withFiles: (Prepared, URL?) -> (HandoffDocument, String) = { prepared, _ in (prepared.document, "") }
     var selectedDownloads: (Prepared) -> [DownloadedArtifact] = { _ in [] }
     /// The files list: what the conversation refers to and what can be downloaded now.
     var fileRows: () -> [FileRow] = { [] }
-    var downloadFiles: ([String], @escaping () -> Void) -> Void = { _, done in done() }
+    var downloadFiles: ([String], @escaping (String?) -> Void) -> Void = { _, done in done(nil) }
     /// Some turns of a preparation, projected by the compiler in the page's isolated world.
     var project: (Prepared, [TurnInfo], String, @escaping (ProjectionResult) -> Void) -> Void = { _, _, _, done in
         done(.failure("Choosing turns is not available here."))
     }
     /// Whether this app may use Accessibility; replaceable so snapshots can show the trusted bar.
     var isTrusted: () -> Bool = { AXIsProcessTrusted() }
+    var copyPasteboard = NSPasteboard.general
     var log = DeliveryLog.shared
     private var filesPopover: NSPopover?
     private var turnsPopover: NSPopover?
     /// What the scope menu says for the next Add. Not saved; back to Auto after an Add lands and when
     /// the source conversation or the target changes.
     private var scopeChoice = ScopeChoice.auto
+    private var useSavedFilesOnly = false
+    private var automaticDownloads: Bool { UserDefaults.standard.bool(forKey: Preferences.downloadOnAdd) }
     /// Which conversation the chosen window shows, as far as it can be told (see `identify`).
     private(set) var target: TargetIdentity?
     private var sessions: [WindowSession] = []
     private var scopeSignature = ""
     private var sourceKey: String?
     private var source = SourceState.waiting
+    private var capturePage: String?
+    private var visibleRequest: UUID?
+    private var copyRequest: UUID?
     private let registry = ComposerRegistry()
     private var targets: [Target] = []
     /// The chosen destination: a composer window, or a terminal window. Never both. A composer window's
@@ -50,15 +58,26 @@ final class HandoffBar: NSViewController {
     private var discovering = false
     private var busy = false
     private var operation = UUID()
+    private var waitingForFiles: (id: UUID, revision: UUID, done: (FileWaitResult) -> Void)?
     private(set) var panelOpen = false
 
     private let sourceTitle = label(size: 13, weight: .semibold)
     private let sourceDetail = label(size: 11, color: .secondaryLabelColor)
     private let tag = Tag()
     private lazy var retry = NSButton(title: "Retry Capture", target: self, action: #selector(retrySource))
+    private lazy var capture = NSButton(title: "Capture Visible", target: self, action: #selector(captureSource))
+    private lazy var captureIcon = iconButton("capture-text", "Capture visible text", #selector(captureSource), self)
     private lazy var preview = iconButton("preview", "Preview the whole conversation as read", #selector(showPreview), self)
     private lazy var save = iconButton("save", "Save Markdown…", #selector(saveMarkdown), self)
-    private lazy var copy = iconButton("copy", "Copy conversation", #selector(copyMarkdown), self)
+    private lazy var copy: NSButton = {
+        let button = iconButton("copy", "Copy conversation", #selector(copyMarkdown), self)
+        button.toolTip = "Copy conversation. Option-click to copy the latest exchange."
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Copy Latest Exchange", action: #selector(copyLatestExchange), keyEquivalent: "").target = self
+        button.menu = menu
+        return button
+    }()
+    private lazy var copyLatest = NSButton(title: "Copy Latest", target: self, action: #selector(copyLatestExchange))
     private lazy var filesButton: NSButton = {
         let button = NSButton(title: "", image: glyph("attach") ?? NSImage(), target: self, action: #selector(showFiles))
         button.bezelStyle = .accessoryBarAction
@@ -83,6 +102,7 @@ final class HandoffBar: NSViewController {
     private var pickerSignature = ""
     private var statusIsResult = false
     private var statusIsAccessHint = false
+    private var repeatOffer: UUID?
 
     override func loadView() {
         let chatIcon = NSImageView(image: glyph("chat", size: 15) ?? NSImage())
@@ -96,11 +116,14 @@ final class HandoffBar: NSViewController {
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 3
-        retry.bezelStyle = .rounded
-        retry.controlSize = .small
+        for button in [retry, capture] {
+            button.bezelStyle = .rounded
+            button.controlSize = .small
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
         retry.toolTip = "Read the conversation on this page again"
-        retry.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let sourceRow = NSStackView(views: [chatIcon, text, NSView(), retry, filesButton, preview, copy, save])
+        capture.toolTip = "Use the text currently visible in ChatGPT as an unverified snapshot"
+        let sourceRow = NSStackView(views: [chatIcon, text, NSView(), retry, capture, captureIcon, filesButton, preview, copy, save])
         sourceRow.alignment = .centerY
         sourceRow.spacing = 2
         sourceRow.setCustomSpacing(9, after: chatIcon)
@@ -132,17 +155,23 @@ final class HandoffBar: NSViewController {
         scopeRow.edgeInsets = NSEdgeInsets(top: 0, left: 22, bottom: 0, right: 0)
         let lockIcon = NSImageView(image: glyph("lock") ?? NSImage())
         lockIcon.contentTintColor = .systemOrange
-        let accessText = label("Accessibility is off. It is needed to add into other apps.", size: 11, color: .secondaryLabelColor)
+        let accessText = label("Allow Accessibility for Add.", size: 11, color: .secondaryLabelColor)
         allow.bezelStyle = .rounded
         allow.controlSize = .small
         allow.setContentHuggingPriority(.required, for: .horizontal)
-        access.setViews([lockIcon, accessText, NSView(), allow], in: .leading)
+        copyLatest.bezelStyle = .rounded
+        copyLatest.controlSize = .small
+        copyLatest.toolTip = "Copy the latest exchange for pasting in another app"
+        copyLatest.setContentHuggingPriority(.required, for: .horizontal)
+        copyLatest.setContentCompressionResistancePriority(.required, for: .horizontal)
+        access.setViews([lockIcon, accessText, NSView(), copyLatest, allow], in: .leading)
         access.spacing = 6
 
         statusText.maximumNumberOfLines = 2
         statusText.lineBreakMode = .byWordWrapping
         statusText.cell?.truncatesLastVisibleLine = true
         statusActions.spacing = 4
+        statusActions.isHidden = true
         statusActions.setContentHuggingPriority(.required, for: .horizontal)
         statusText.setContentHuggingPriority(.defaultLow, for: .horizontal)
         statusText.preferredMaxLayoutWidth = 250 // Wraps beside a question's buttons; the row widens it when there are none.
@@ -180,19 +209,30 @@ final class HandoffBar: NSViewController {
 
     // MARK: state
 
-    func show(_ state: SourceState) {
+    func show(_ state: SourceState, capturePage: String? = nil) {
+        if self.capturePage != capturePage && visibleRequest != nil {
+            visibleRequest = nil
+            say("")
+        }
+        self.capturePage = capturePage
+        if prepared?.revision != state.prepared?.revision { copyRequest = nil }
+        if repeatOffer != nil && prepared?.revision != state.prepared?.revision { say("") }
         source = state
-        let key = prepared.map { $0.sourceId ?? $0.page }
+        let key = prepared.map { $0.provisionalToken?.uuidString ?? $0.sourceId ?? $0.page }
         let moved = key != sourceKey
         // An Add or Save result belongs to the conversation it was about, and stays while that conversation
         // is shown, through its replies and reloads; target problems stay.
         if moved && !busy && statusIsResult { say("") }
         // The turn picker chooses from what the bar shows; with nothing shown, or another conversation, it closes.
-        if moved { turnsPopover?.close() }
+        if moved { turnsPopover?.close(); filesPopover?.close() }
         // A manual scope is for this conversation only.
         if moved && key != nil {
             sourceKey = key
             scopeChoice = .auto
+            useSavedFilesOnly = false
+        }
+        if let wait = waitingForFiles, wait.revision != prepared?.revision {
+            resolveFileWait(wait.id, result: .obsolete)
         }
         render()
     }
@@ -205,14 +245,39 @@ final class HandoffBar: NSViewController {
 
     private var prepared: Prepared? { source.prepared }
 
+    private func revalidate(_ capture: Prepared, done: @escaping (Bool) -> Void) {
+        guard isCurrent(capture) else { return done(false) }
+        if capture.provisionalToken != nil { checkProvisional(capture, done) }
+        else { done(true) }
+    }
+
     @objc private func retrySource() {
         if let page = source.retryPage { retryCapture(page) }
     }
 
+    @objc private func captureSource() {
+        guard let page = capturePage, visibleRequest == nil, !busy else { return }
+        copyRequest = nil
+        let id = UUID()
+        visibleRequest = id
+        say("Reading visible text…", glyph: "waiting")
+        render()
+        captureVisible(page) { [weak self] success in
+            guard let self, self.visibleRequest == id else { return }
+            self.visibleRequest = nil
+            if success { self.say("") }
+            else { self.say("No readable text is visible yet. Scroll to the chat and try again.", glyph: "info", result: true) }
+            self.render()
+        }
+    }
+
     private func render() {
         guard isViewLoaded else { return }
-        renderingAnalysis = .some(analysis)
-        defer { renderingAnalysis = nil }
+        let trusted = isTrusted()
+        if !trusted, let wait = waitingForFiles {
+            return resolveFileWait(wait.id, result: .accessRevoked)
+        }
+        var sourceHelp: String?
         switch source {
         case .waiting:
             sourceTitle.stringValue = "No conversation yet"
@@ -228,15 +293,16 @@ final class HandoffBar: NSViewController {
             // Only inline paste is held to the 2 MB a message box takes; file-path delivery writes up to 16 MB.
             let tooLong = !usesFilePath && prepared.markdown.utf8.count > maximumTextBytes
             let files = prepared.files + selectedDownloads(prepared).count
-            sourceDetail.stringValue = "\(prepared.turns) turns · \(files) file\(files == 1 ? "" : "s")"
-                + (replying ? " · reply in progress" : "")
-                + (tooLong ? " · too long for inline paste: use file path, choose turns, or save" : "")
+            let counts = "\(prepared.turns) turns · \(files) file\(files == 1 ? "" : "s")"
+            let size = tooLong ? " · too long for inline paste: use file path, choose turns, or save" : ""
+            sourceDetail.stringValue = prepared.provisionalToken != nil ? "New chat" : replying ? "Replying" : prepared.manuallyCaptured ? "Visible text" : counts + size
+            sourceHelp = [counts + size,
+                          replying ? "Add, Copy and Save use the current capture. Choose Capture visible text to update it while the reply runs." : nil,
+                          prepared.manuallyCaptured ? "A snapshot of the text visible when you captured it." : nil]
+                .compactMap { $0 }.joined(separator: "\n")
         }
         sourceTitle.toolTip = prepared?.page
-        sourceDetail.toolTip = sourceDetail.stringValue
-        if case .ready(_, true) = source {
-            sourceDetail.toolTip = "Add, Copy and Save use the previous capture while the reply is running. Use Export Visible Chat for a snapshot now."
-        }
+        sourceDetail.toolTip = sourceHelp ?? sourceDetail.stringValue
         if let prepared {
             if prepared.verification == "verified" { tag.show("Verified", glyph: "done", dashed: false) }
             else if prepared.verification == "unverified" {
@@ -246,16 +312,25 @@ final class HandoffBar: NSViewController {
         }
         tag.isHidden = prepared == nil
         retry.isHidden = source.retryPage == nil
+        retry.isEnabled = visibleRequest == nil
+        capture.isHidden = capturePage == nil || prepared != nil
+        captureIcon.isHidden = capturePage == nil || prepared == nil
+        capture.isEnabled = visibleRequest == nil && !busy
+        captureIcon.isEnabled = capture.isEnabled
         preview.isHidden = prepared == nil
         save.isHidden = prepared == nil
         copy.isHidden = prepared == nil
+        save.isEnabled = !busy
+        copy.isEnabled = !busy
         filesButton.isHidden = (prepared?.attachments.isEmpty ?? true)
         filesButton.title = "\(prepared?.attachments.count ?? 0)"
         filesButton.setAccessibilityLabel("Files: \(prepared?.attachments.count ?? 0)")
 
-        let trusted = isTrusted()
         if trusted && statusIsAccessHint { say("") }
         access.isHidden = trusted
+        copyLatest.isHidden = prepared?.turnList.isEmpty != false
+        copyLatest.isEnabled = !busy
+        allow.isEnabled = !busy
         targetRow.isHidden = !trusted
         renderPicker(trusted: trusted)
         picker.isEnabled = !targets.isEmpty && !busy
@@ -277,7 +352,7 @@ final class HandoffBar: NSViewController {
         } ?? false
         // A window just chosen is read off the main thread first; until then Add waits for it.
         let reading = composer != nil && target == nil
-        add.isEnabled = addable && hasDestination && !busy && !reading
+        add.isEnabled = addable && hasDestination && !busy && !reading && visibleRequest == nil
         if reading { add.toolTip = "Reading the window…" }
         // Accent only when it can act; a disabled accent button reads as pale text on blue.
         add.bezelColor = add.isEnabled ? .controlAccentColor : nil
@@ -286,13 +361,11 @@ final class HandoffBar: NSViewController {
 
     // MARK: scope
 
-    /// What the log knows about this conversation in the chosen target. Worked out once per render.
+    /// What the log knows about this capture in the chosen target.
     private var analysis: ScopeAnalysis? {
-        if let rendering = renderingAnalysis { return rendering }
         guard let prepared else { return nil }
-        return analyzeScope(turns: prepared.turnList, source: prepared.sourceId, target: target, records: log.records)
+        return log.scopeAnalysis(revision: prepared.revision, turns: prepared.turnList, source: prepared.sourceId, target: target)
     }
-    private var renderingAnalysis: ScopeAnalysis??
 
     private var currentScope: ResolvedScope? {
         guard let prepared, let analysis else { return nil }
@@ -321,17 +394,20 @@ final class HandoffBar: NSViewController {
         }
         let inlinePaste = composer != nil && deliveryMode == .pasteText
         if inlinePaste { detail = detail.isEmpty ? "Paste full text" : "\(detail) · paste full text" }
+        let existingOnly = useSavedFilesOnly && automaticDownloads && prepared?.attachments.isEmpty == false
+        if existingOnly { detail += " · using existing files" }
         scopeDetail.stringValue = detail
         scopeDetail.toolTip = detail
         let quiet = !trusted || scope == nil || !hasDestination
-            || (scope?.mode == "all" && scope?.automatic == true && !canBind && !bound && !inlinePaste)
+            || (scope?.mode == "all" && scope?.automatic == true && !canBind && !bound && !inlinePaste && !existingOnly)
         scopeDetail.isHidden = quiet
         if quiet { bindButton.isHidden = true }
         fitNotes()
 
         guard let scope, let analysis, let prepared else { return }
         let signature = [scope.label, "\(scopeChoice)", "\(analysis.newApplicable)", "\(analysis.newTurns.count)", "\(String(describing: target?.confidence))",
-                         "\(analysis.changedTurns.count)", "\(prepared.turnList.count)", "\(terminal != nil)", deliveryMode.rawValue].joined(separator: "|")
+                         "\(analysis.changedTurns.count)", "\(prepared.turnList.count)", "\(terminal != nil)", deliveryMode.rawValue,
+                         "\(automaticDownloads && !prepared.attachments.isEmpty)", "\(existingOnly)"].joined(separator: "|")
         guard signature != scopeSignature else { return }
         scopeSignature = signature
         let menu = NSMenu()
@@ -345,7 +421,7 @@ final class HandoffBar: NSViewController {
         let item = { (title: String, choice: ScopeChoice?, enabled: Bool, action: Selector) in
             let entry = NSMenuItem(title: title, action: enabled ? action : nil, keyEquivalent: "")
             entry.image = choice.map { choice -> String in
-                switch choice { case .new, .newAndChanged: return "new"; case .all: return "all"; case .chosen, .again: return "chosen"; case .auto: return "" }
+                switch choice { case .new, .newAndChanged, .latest: return "new"; case .all: return "all"; case .chosen, .again: return "chosen"; case .auto: return "" }
             }.flatMap { $0.isEmpty ? nil : scopeGlyph($0) }
             entry.target = self
             entry.isEnabled = enabled
@@ -375,12 +451,20 @@ final class HandoffBar: NSViewController {
             item("New and changed · \(analysis.newTurns.count + analysis.changedTurns.count)", .newAndChanged, true, #selector(pickScope(_:)))
         }
         item("All turns · \(prepared.turnList.count)", .all, true, #selector(pickScope(_:)))
+        item("Latest exchange", .latest, !prepared.turnList.isEmpty, #selector(pickScope(_:)))
         let chosen: Bool = { if case .chosen = scopeChoice { return true }; return false }()
         let choose = NSMenuItem(title: "Choose turns…", action: #selector(chooseTurns), keyEquivalent: "")
         choose.image = scopeGlyph("chosen")
         choose.target = self
         choose.state = chosen ? .on : .off
         menu.addItem(choose)
+        if automaticDownloads && !prepared.attachments.isEmpty {
+            menu.addItem(.separator())
+            let files = menu.addItem(withTitle: "Use Existing Files for This Add", action: #selector(toggleUseSavedFiles), keyEquivalent: "")
+            files.target = self
+            files.state = existingOnly ? .on : .off
+            files.toolTip = "Include saved files and keep other files as references. Skip new downloads for this Add."
+        }
         if terminal == nil {
             menu.addItem(.separator())
             for mode in DeliveryMode.allCases {
@@ -394,6 +478,12 @@ final class HandoffBar: NSViewController {
         }
         scopeButton.menu = menu
         scopeButton.setTitle(scope.label)
+    }
+
+    @objc private func toggleUseSavedFiles() {
+        useSavedFilesOnly.toggle()
+        if statusIsResult { say("") }
+        render()
     }
 
     @objc private func pickDeliveryMode(_ sender: NSMenuItem) {
@@ -412,6 +502,7 @@ final class HandoffBar: NSViewController {
 
     @objc private func chooseTurns() {
         guard let prepared, let analysis else { return }
+        if repeatOffer != nil { say("") }
         turnsPopover?.close()
         // Start from what the scope offers now, plus the earlier turns whose text changed since added.
         let start: Set<String> = {
@@ -519,7 +610,10 @@ final class HandoffBar: NSViewController {
     func select(_ chosen: WindowChoice?, identity: TargetIdentity? = nil) {
         let sameWindow: Bool
         if let chosen, let composer, CFEqual(chosen.window, composer.window) { sameWindow = true } else { sameWindow = false }
-        if !sameWindow { lastBox = nil }
+        if !sameWindow && (chosen != nil || composer != nil) {
+            lastBox = nil
+            useSavedFilesOnly = false
+        }
         composer = chosen
         if chosen != nil { terminal = nil }
         if let identity { return settle(identity) }
@@ -543,7 +637,12 @@ final class HandoffBar: NSViewController {
     private func settle(_ identity: TargetIdentity?) {
         let before = target
         target = identity
-        if target != before { scopeChoice = .auto; turnsPopover?.close(); lastBox = nil }
+        if target != before {
+            if repeatOffer != nil { say("") }
+            scopeChoice = .auto; turnsPopover?.close(); lastBox = nil
+            useSavedFilesOnly = false
+            if let wait = waitingForFiles { resolveFileWait(wait.id, result: .obsolete) }
+        }
         render()
     }
 
@@ -581,15 +680,17 @@ final class HandoffBar: NSViewController {
     func select(terminal choice: WindowChoice) {
         composer = nil
         terminal = choice
+        useSavedFilesOnly = false
         select(nil)
     }
 
     @objc private func toggleBinding() {
         guard let session = composer.map({ session(for: $0, title: axString($0.window, kAXTitleAttribute) ?? $0.title) }) ?? terminal.map({ session(forTerminal: $0) }) else { return }
+        if repeatOffer != nil { say("") }
         session.bound.toggle()
-        target = identifyDestination()
         scopeChoice = .auto
-        render()
+        useSavedFilesOnly = false
+        settle(identifyDestination())
     }
 
     /// Rebuilt only when its rows change, so page updates never disturb an open menu.
@@ -605,7 +706,8 @@ final class HandoffBar: NSViewController {
         picker.item(at: 0)?.isEnabled = false
         // Added as menu items: `addItem(withTitle:)` drops an earlier item with the same title.
         let row = { (target: Target) in
-            let item = NSMenuItem(title: target.window.isEmpty ? target.app : "\(target.app) · \(target.window)", action: nil, keyEquivalent: "")
+            let title = target.window.isEmpty ? target.app : "\(target.window) · \(target.app)"
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             item.representedObject = target.id
             item.image = target.icon.map { icon in
                 let copy = icon.copy() as! NSImage
@@ -634,6 +736,7 @@ final class HandoffBar: NSViewController {
 
     /// The status line, with up to two small buttons for a question it asks.
     private func say(_ text: String, glyph name: String? = nil, result: Bool = false, actions: [(String, () -> Void)] = []) {
+        repeatOffer = nil
         statusIsResult = result
         statusIsAccessHint = false
         statusIsBoxHint = false
@@ -721,14 +824,12 @@ final class HandoffBar: NSViewController {
     private func restoredTarget() -> WindowChoice? {
         guard UserDefaults.standard.bool(forKey: Preferences.restoreLastWindow),
               let last = UserDefaults.standard.dictionary(forKey: "LastTarget") as? [String: String],
-              let target = targets.first(where: { target in
-                  guard let choice = registry.choice(target.id) else { return false }
-                  return choice.app.bundleIdentifier == last["app"] && choice.title == last["title"]
-              }) else { return nil }
-        return registry.choice(target.id)
+              let app = last["app"], !app.isEmpty, let title = last["title"] else { return nil }
+        return registry.restorableChoice(app: app, title: title)
     }
 
     @objc private func allowAccess() {
+        guard !busy else { return }
         // macOS shows its prompt in an ordinary window; the floating panel would cover it.
         view.window?.orderOut(nil)
         _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
@@ -782,7 +883,7 @@ final class HandoffBar: NSViewController {
             box.isEnabled = row.saved == nil
             box.state = box.isEnabled ? .on : .off
             box.lineBreakMode = .byTruncatingMiddle
-            let state: NSView = row.saved.map { FileDrag($0) } ?? label("Not downloaded", size: 11, color: .secondaryLabelColor)
+            let state: NSView = row.saved.map { FileDrag($0, verify: row.canDrag) } ?? label("Not downloaded", size: 11, color: .secondaryLabelColor)
             let line = NSStackView(views: [box, NSView(), state])
             line.widthAnchor.constraint(equalToConstant: 380).isActive = true
             list.addArrangedSubview(line)
@@ -801,9 +902,14 @@ final class HandoffBar: NSViewController {
         note.preferredMaxLayoutWidth = 388
         let downloadButton = ClosureButton(title: "Download Selected", glyph: "download") { [weak self] in
             let ids = boxes.filter { $0.0.state == .on }.map(\.1)
-            guard !ids.isEmpty else { return }
-            self?.say("Downloading \(ids.count) file\(ids.count == 1 ? "" : "s")…", glyph: "waiting")
-            self?.downloadFiles(ids) { self?.filesPopover?.close(); self?.render() }
+            guard let self, !ids.isEmpty, !self.busy else { return }
+            let page = self.capturePage
+            self.say("Downloading \(ids.count) file\(ids.count == 1 ? "" : "s")…", glyph: "waiting")
+            self.downloadFiles(ids) { [weak self, weak popover = self.filesPopover] report in
+                guard let self, page == self.capturePage else { return }
+                if self.filesPopover === popover { popover?.close() }
+                self.filesChanged(report)
+            }
         }
         downloadButton.isEnabled = !boxes.isEmpty
         let showFolder = ClosureButton(title: "Show Folder", glyph: "folder") {
@@ -829,23 +935,64 @@ final class HandoffBar: NSViewController {
     }
 
     func filesChanged(_ message: String?) {
-        if let message { say(message, glyph: "done", result: true) }
+        if let message, !busy, statusActions.isHidden { say(message, glyph: "done", result: true) }
         render()
     }
 
-    func imageExportStatus(_ message: String, success: Bool) {
+    func saveStatus(_ message: String, success: Bool) {
+        guard !busy, statusActions.isHidden else { return }
         say(message, glyph: success ? "done" : "error", result: true)
     }
 
     @objc private func copyMarkdown() {
-        guard let prepared else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(includingArtifacts(selectedDownloads(prepared), in: prepared.markdown), forType: .string)
-        say("Copied. Click the target's message box and press ⌘V.", glyph: "done", result: true)
+        if NSApp.currentEvent?.modifierFlags.contains(.option) == true { return copyLatestExchange() }
+        guard !busy, let prepared else { return }
+        copyCapture(prepared, scope: nil)
+    }
+
+    @objc private func copyLatestExchange() {
+        guard !busy, let prepared, let analysis, !prepared.turnList.isEmpty else { return }
+        copyCapture(prepared, scope: resolveScope(.latest, turns: prepared.turnList, analysis: analysis))
+    }
+
+    private func copyCapture(_ capture: Prepared, scope: ResolvedScope?) {
+        let request = UUID()
+        copyRequest = request
+        let board = copyPasteboard
+        let clipboard = board.changeCount
+        let files = selectedDownloads(capture)
+        let copyText = { [weak self] (markdown: String) in
+            guard let self, self.copyRequest == request, !self.busy else { return }
+            self.revalidate(capture) { [weak self] current in
+                guard let self, self.copyRequest == request, !self.busy else { return }
+                self.copyRequest = nil
+                guard current else { return self.say("The capture changed. Copy again from the current chat.", glyph: "info", result: true) }
+                let text = includingArtifacts(files, in: markdown)
+                guard board.changeCount == clipboard else {
+                    return self.say("The clipboard changed. Copy again to replace it.", glyph: "info", result: true)
+                }
+                board.clearContents()
+                guard board.setString(text, forType: .string) else {
+                    return self.say("Could not write to the clipboard. Try Copy again.", glyph: "error", result: true)
+                }
+                let message = scope == nil ? "Conversation copied." : "Latest exchange copied."
+                self.say("\(message) Paste it where it should go.", glyph: "done", result: true)
+            }
+        }
+        guard let scope, !scope.everything else { return copyText(capture.markdown) }
+        project(capture, scope.turns, scope.note) { [weak self] result in
+            guard let self, self.copyRequest == request, !self.busy else { return }
+            switch result {
+            case .success(let text): copyText(text.markdown)
+            case .failure(let message):
+                self.copyRequest = nil
+                self.say(message, glyph: "error", result: true)
+            }
+        }
     }
 
     @objc private func saveMarkdown() {
-        guard let prepared else { return }
+        guard !busy, let prepared else { return }
         let downloads = selectedDownloads(prepared)
         let panel = NSSavePanel()
         panel.level = aboveChatPanel
@@ -855,83 +1002,167 @@ final class HandoffBar: NSViewController {
         panel.begin { [weak self] response in
             self?.panelOpen = false
             guard response == .OK, let url = panel.url else { return }
-            do {
-                try Data(includingArtifacts(downloads, in: prepared.markdown).utf8).write(to: url, options: .atomic)
-                self?.say("Saved \(url.lastPathComponent).", glyph: "done", result: true)
-            } catch { self?.say("Could not save there. Choose another folder.", glyph: "error") }
+            let write = { [weak self] (current: Bool) in
+                guard current else {
+                    self?.saveStatus("The new-chat capture changed. Capture it again before saving.", success: false)
+                    return
+                }
+                do {
+                    try Data(includingArtifacts(downloads, in: prepared.markdown).utf8).write(to: url, options: .atomic)
+                    self?.saveStatus("Saved \(url.lastPathComponent).", success: true)
+                } catch { self?.saveStatus("Could not save there. Choose another folder.", success: false) }
+            }
+            if prepared.provisionalToken != nil { self?.revalidate(prepared, done: write) }
+            else { write(true) }
         }
     }
 
     // MARK: add
 
+    enum FileWaitResult {
+        case downloaded(String?), existing, obsolete, accessRevoked
+    }
+
+    /// Wait for attachments unless the user proceeds first. Only the winning event can continue Add.
+    func waitForFiles(_ keys: [String], revision: UUID, done: @escaping (FileWaitResult) -> Void) {
+        let id = UUID()
+        waitingForFiles = (id, revision, done)
+        say("Preparing \(keys.count) file\(keys.count == 1 ? "" : "s")…", glyph: "waiting", actions: [
+            ("Add with Existing Files", { [weak self] in self?.resolveFileWait(id, result: .existing) })
+        ])
+        let help = "Add now with saved files and references. Already requested downloads can finish separately."
+        statusText.toolTip = help
+        if let button = statusActions.views(in: .leading).first as? NSButton {
+            button.toolTip = help
+            button.setAccessibilityHelp(help)
+        }
+        downloadFiles(keys) { [weak self] report in self?.resolveFileWait(id, result: .downloaded(report)) }
+    }
+
+    private func resolveFileWait(_ id: UUID, result: FileWaitResult) {
+        guard let wait = waitingForFiles, wait.id == id else { return }
+        waitingForFiles = nil
+        wait.done(result)
+    }
+
     /// Add: the scope shown, unless it is exactly what was just added (then it asks first), or there is
     /// nothing new (then it offers the last batch again).
     @objc private func addContext() {
-        guard !busy, hasDestination, prepared != nil, let scope = currentScope, let analysis else { return }
+        guard !busy, visibleRequest == nil, hasDestination, let prepared, let scope = currentScope, let analysis else { return }
         if scope.mode == "new" && scope.turns.isEmpty {
             guard !analysis.lastBatch.isEmpty else { return }
-            let again = resolveScope(.again, turns: prepared!.turnList, analysis: analysis)
-            return say("Nothing new since last add. Add the last \(again.turns.count == 1 ? "turn" : "\(again.turns.count) turns") again?",
-                       glyph: "info", actions: [("Add Again", { [weak self] in self?.run(again) }), ("Cancel", { [weak self] in self?.say("") })])
+            let again = resolveScope(.again, turns: prepared.turnList, analysis: analysis)
+            let count = again.turns.count
+            return offerRepeat(again, revision: prepared.revision,
+                               message: "Nothing new since last add. Add the last \(count == 1 ? "turn" : "\(count) turns") again?")
         }
         if isAlreadyAdded(scope, analysis: analysis) {
             let again = ResolvedScope(mode: "again", turns: scope.turns, note: "added again", everything: scope.everything,
                                       label: scope.label, detail: scope.detail, automatic: false)
-            return say("Already added — Add again?", glyph: "info",
-                       actions: [("Add Again", { [weak self] in self?.run(again) }), ("Cancel", { [weak self] in self?.say("") })])
+            return offerRepeat(again, revision: prepared.revision, message: "Already added — Add again?")
         }
         run(scope)
     }
 
-    /// Prepares the text for these turns, downloads their files, appends to the draft, and records each
-    /// step: prepared → insertion_attempted → composer_inserted, failed or unknown.
-    private func run(_ scope: ResolvedScope) {
-        guard !busy, hasDestination, let frozen = prepared, !scope.turns.isEmpty else { return }
-        let downloads = selectedDownloads(frozen)
-        // The window's message box is found now, as it is (web editors rebuild theirs), and kept for this Add.
-        // Its title is taken now too: a window renamed during the Add is not written to.
-        var selected: Composer?
-        if let chosen = composer {
-            let window = titledNow(chosen)
-            // Only for the conversation it was used in: a window showing another one (another tab, say)
-            // may keep the old box alive but hidden.
-            let kept = lastBox.flatMap { last in
-                last.conversation == target?.conversation && same(axElement(last.box, kAXWindowAttribute), window.window)
-                    && axString(last.box, kAXRoleAttribute) == kAXTextAreaRole ? last.box : nil
-            }
-            let (field, problem) = !validWindow(window) ? (nil, "the window closed") : kept.map { ($0, "") } ?? inspectComposer(window)
-            guard let field else {
-                let app = safeLabel(window.app.localizedName ?? "the app", limit: 24)
-                say(problem == "click into its message box once" ? "Click once into the message box in \(app), then Add again. Nothing was added."
-                    : "\(app): \(problem). Nothing was added.", glyph: "error", result: true)
-                return render()
-            }
-            selected = Composer(choice: window, editor: field)
-        }
-        let tab = terminal
-        let useFile = tab != nil || deliveryMode == .filePath
-        // The target is read again right before writing: a window that now shows another conversation is
-        // not the one the scope was worked out for.
-        let identity = identifyDestination()
-        guard let identity, identity == target else {
-            target = identity
-            scopeChoice = .auto
-            say("The target conversation changed. Check the turns to add, then Add again.", glyph: "error", result: true)
-            return render()
-        }
-        if let selected { lastBox = (selected.editor, identity.conversation) }
-        busy = true
-        operation = UUID()
-        let id = operation
+    private func offerRepeat(_ scope: ResolvedScope, revision: UUID, message: String) {
+        let id = UUID()
+        let mode = deliveryMode
+        say(message, glyph: "info", result: true, actions: [("Add Again", { [weak self] in
+            guard let self, self.repeatOffer == id else { return }
+            self.say("")
+            guard self.prepared?.revision == revision, self.deliveryMode == mode else { return }
+            self.run(scope)
+        }), ("Cancel", { [weak self] in self?.say("") })])
+        repeatOffer = id
+    }
+
+    private struct AddIntent {
+        let id = UUID()
         let trace = HandoffTrace()
-        trace.record(.started, turns: scope.turns.count, scope: scope.mode, target: (selected?.choice ?? tab)?.app.bundleIdentifier)
+        let capture: Prepared
+        let scope: ResolvedScope
+        let identity: TargetIdentity
+        let useFile: Bool
+        let fetchFiles: Bool
+        let downloads: [DownloadedArtifact]
+    }
+
+    /// Check the selected target without making the panel wait for the other app's AX tree.
+    private func run(_ scope: ResolvedScope) {
+        guard !busy, hasDestination, let frozen = prepared, let target, !scope.turns.isEmpty else { return }
+        let chosen = composer, tab = terminal
+        let intent = AddIntent(capture: frozen, scope: scope, identity: target, useFile: usesFilePath,
+                               fetchFiles: automaticDownloads && !useSavedFilesOnly, downloads: selectedDownloads(frozen))
+        busy = true
+        operation = intent.id
+        say("Checking the target window…", glyph: "waiting")
+        render()
+        intent.trace.record(.started, turns: scope.turns.count, scope: scope.mode, target: (chosen ?? tab)?.app.bundleIdentifier)
+
+        let ready: (WindowReading?, Composer?, String) -> Void = { [weak self] reading, selected, problem in
+            guard let self, self.operation == intent.id else { return }
+            guard self.isTrusted() else { return self.finish("Turn on Accessibility, then Add again.", glyph: "error") }
+            guard self.isCurrent(frozen), self.composer === chosen, self.terminal === tab else {
+                return self.finish("The source or target changed. Nothing was added.", glyph: "error")
+            }
+            let identity = chosen.flatMap { choice in reading.map { self.identify(composer: choice, reading: $0) } }
+                ?? tab.map { self.identify(terminal: $0) }
+            guard identity == target else {
+                self.settle(identity)
+                return self.finish("The target conversation changed. Check the turns to add, then Add again.", glyph: "error")
+            }
+            if let chosen, selected == nil {
+                let app = safeLabel(chosen.app.localizedName ?? "the app", limit: 24)
+                let message = problem == "click into its message box once"
+                    ? "Click once into the message box in \(app), then Add again. Nothing was added."
+                    : "\(app): \(problem). Nothing was added."
+                return self.finish(message, glyph: "error")
+            }
+            if let selected { self.lastBox = (selected.editor, target.conversation) }
+            self.useSavedFilesOnly = false
+            intent.trace.record(.targetChecked)
+            self.performAdd(intent, selected: selected, tab: tab)
+        }
+
+        guard let chosen else { return ready(nil, nil, "") }
+        let kept = lastBox.flatMap { $0.conversation == target.conversation ? $0.box : nil }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let initialFocus = ComposerFocus(chosen.app)
+            let reading = WindowReading(chosen)
+            let window = WindowChoice(app: chosen.app, launchDate: chosen.launchDate, window: chosen.window, title: reading.title)
+            let field: AXUIElement?
+            let problem: String
+            if let kept, same(axElement(kept, kAXWindowAttribute), window.window),
+               axString(kept, kAXRoleAttribute) == kAXTextAreaRole, validWindow(window) {
+                field = kept
+                problem = ""
+            } else {
+                (field, problem) = inspectComposer(window)
+            }
+            guard ComposerFocus(chosen.app) == initialFocus else {
+                return DispatchQueue.main.async { ready(reading, nil, "the focus changed while checking the window") }
+            }
+            let selected = field.map { Composer(choice: window, editor: $0, initialFocus: initialFocus) }
+            DispatchQueue.main.async { ready(reading, selected, problem) }
+        }
+    }
+
+    /// Project the frozen scope and hand it to the same checked editor after any file work.
+    private func performAdd(_ intent: AddIntent, selected: Composer?, tab: WindowChoice?) {
+        let frozen = intent.capture, scope = intent.scope, identity = intent.identity, trace = intent.trace
+        let useFile = intent.useFile
+        let downloads = intent.downloads
         let receipt = frozen.sourceId.map {
             log.begin(source: $0, target: identity, mode: scope.mode, turns: scope.turns, attachments: scope.turns.flatMap(\.files))
         }
+        let sourceValid: () -> Bool = { [weak self] in
+            guard let self, self.operation == intent.id, let current = self.prepared else { return false }
+            return current.revision == frozen.revision && self.isCurrent(frozen)
+        }
         let valid: () -> Bool = { [weak self] in
-            guard let self, self.operation == id, let current = self.prepared else { return false }
-            // Files can take a while: the target window may show another conversation by the time we write.
-            return current.revision == frozen.revision && self.isCurrent(frozen) && self.identifyDestination() == identity
+            // Files can take a while: confirm the destination again before writing.
+            guard let self, self.isTrusted(), sourceValid() else { return false }
+            return self.identifyDestination() == identity
         }
         let app = safeLabel((selected?.choice ?? tab)?.app.localizedName ?? "the app", limit: 24)
         let what = scope.everything ? "all \(scope.turns.count) turn\(scope.turns.count == 1 ? "" : "s")"
@@ -941,23 +1172,39 @@ final class HandoffBar: NSViewController {
 
         // For a terminal, the line can always be copied again once the file is written.
         var mention = ""
-        let copyLine = {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(mention, forType: .string)
+        let copyLine = { [weak self] (copied: @escaping () -> Void) in
+            guard let self, !self.busy else { return }
+            let board = NSPasteboard.general
+            let change = board.changeCount
+            let write = { [weak self] (current: Bool) in
+                guard let self, !self.busy else { return }
+                guard current, board.changeCount == change else {
+                    return self.say("The capture or clipboard changed. Copy again from the current chat.", glyph: "info", result: true)
+                }
+                board.clearContents()
+                guard board.setString(mention, forType: .string) else {
+                    return self.say("Could not write the line to the clipboard.", glyph: "error", result: true)
+                }
+                copied()
+            }
+            if frozen.provisionalToken != nil { self.revalidate(frozen, done: write) }
+            else { write(true) }
         }
         let fail = { [weak self] (message: String) in
             trace.record(.failed)
             if let receipt { self?.log.move(receipt, to: .failed) }
             self?.finish("Failed: \(message)", glyph: "error", actions: mention.isEmpty ? [] : [("Copy Line", { [weak self] in
-                copyLine()
-                self?.say("The line is on the clipboard: click where it should go and press ⌘V. Nothing was run.", glyph: "done", result: true)
+                copyLine {
+                    self?.say("The line is on the clipboard: click where it should go and press ⌘V. Nothing was run.", glyph: "done", result: true)
+                }
             })])
         }
-        let append = { [weak self] (text: Prepared) in
+        let appendPrepared = { [weak self] (text: Prepared, downloadReport: String?) in
             guard let self, valid() else { return fail("The conversation changed. Nothing was added.") }
             let targetFolder = useFile ? FilesFolder.folder(for: frozen.title) : nil
             let (body, filesNote) = self.withFiles(text, targetFolder)
-            let markdown = includingArtifacts(downloads, in: body)
+            let appendix = includingArtifacts(downloads, in: "")
+            let markdown = useFile ? body.indexed(appendix: appendix) : body.markdown + appendix
             guard markdown.utf8.count <= maximumMarkdownBytes else {
                 return fail("This hand-off exceeds 16 MiB. Choose fewer turns.")
             }
@@ -971,7 +1218,7 @@ final class HandoffBar: NSViewController {
             if useFile {
                 let scopeTag = HandoffFiles.scopeTag(turns: scope.turns, everything: scope.everything)
                 let name = HandoffFiles.name(conversation: frozen.sourceId, window: identity.conversation, unsaved: frozen.revision.uuidString, scope: scopeTag)
-                switch HandoffFiles.shared.write(markdown, title: frozen.title, name: name, replace: false) {
+                switch HandoffFiles.shared.write(markdown, title: frozen.title, name: name) {
                 case .failure(let problem): return fail(problem.message)
                 case .success(let path):
                     // The path was checked before writing; a mention of it always exists.
@@ -986,9 +1233,17 @@ final class HandoffBar: NSViewController {
             let payload = useFile ? mention : markdown
             let deliver = { (done: @escaping (String, AddOutcome) -> Void) in
                 if let selected {
-                    appendToComposer(selected, text: payload, operationValid: valid, revalidateSource: { reply in reply(valid()) }, completion: done)
+                    appendToComposer(selected, text: payload, operationValid: valid, revalidateSource: { reply in
+                        if frozen.provisionalToken != nil { self.revalidate(frozen, done: reply) }
+                        else { reply(sourceValid()) }
+                    }, completion: done)
                 } else if let tab {
-                    handToTerminal(tab, line: mention, operationValid: valid, completion: done)
+                    let copy = { (current: Bool) in
+                        guard current else { return done("The new-chat capture changed. Nothing was copied.", .failed) }
+                        handToTerminal(tab, line: mention, operationValid: valid, completion: done)
+                    }
+                    if frozen.provisionalToken != nil { self.revalidate(frozen, done: copy) }
+                    else { copy(true) }
                 }
             }
             deliver { [weak self] message, outcome in
@@ -1008,8 +1263,8 @@ final class HandoffBar: NSViewController {
                 case .unconfirmed:
                     trace.record(.unconfirmed)
                     if let receipt { self.log.move(receipt, to: .unknown) }
-                    let there = { (receipt: String) in
-                        ("It's There", { [weak self] in trace.record(.confirmedByUser); self?.settle(receipt, inserted: true) })
+                    let there = { [weak self] (receipt: String) in
+                        ("It's There", { trace.record(.confirmedByUser); self?.settle(receipt, inserted: true) })
                     }
                     guard tab != nil else {
                         return self.finish("Could not confirm. \(message)\(files)", glyph: "unverified", actions: receipt.map { receipt in
@@ -1021,8 +1276,7 @@ final class HandoffBar: NSViewController {
                     // again keeps the question open, so a second paste can still be counted.
                     func ask(_ text: String) {
                         self.finish(text, glyph: "info", actions: (receipt.map { [there($0)] } ?? []) + [("Copy Again", {
-                            copyLine()
-                            ask("Line copied again: click where it goes and press ⌘V. Nothing runs.")
+                            copyLine { ask("Line copied again: click where it goes and press ⌘V. Nothing runs.") }
                         })])
                     }
                     // Two lines fit beside the buttons; the file's name is in the tooltip.
@@ -1031,15 +1285,36 @@ final class HandoffBar: NSViewController {
                 case .failed:
                     fail(message)
                 }
+                if let downloadReport, outcome != .failed, let detail = self.statusText.toolTip {
+                    self.statusText.toolTip = detail + "\n" + downloadReport
+                }
+            }
+        }
+        let append = { [weak self] (text: Prepared, downloadReport: String?) in
+            if frozen.provisionalToken == nil { return appendPrepared(text, downloadReport) }
+            guard let self else { return }
+            self.revalidate(frozen) { current in
+                guard current else { return fail("The new-chat capture changed. Capture it again before adding.") }
+                appendPrepared(text, downloadReport)
             }
         }
         let withFiles = { [weak self] (text: Prepared) in
             // Files first, so their lines can point at local copies.
-            guard let self, UserDefaults.standard.bool(forKey: Preferences.downloadOnAdd), !text.attachments.isEmpty else { return append(text) }
-            self.say("Preparing \(text.attachments.count) file\(text.attachments.count == 1 ? "" : "s")…", glyph: "waiting")
-            self.downloadFiles(text.attachments.map(\.key)) {
-                trace.record(.filesFetched, files: text.attachments.count)
-                append(text)
+            guard let self, intent.fetchFiles, !text.attachments.isEmpty else { return append(text, nil) }
+            self.waitForFiles(text.attachments.map(\.key), revision: frozen.revision) { result in
+                guard self.isTrusted() else { return fail("Turn on Accessibility to add to the target again.") }
+                switch result {
+                case .downloaded(let report):
+                    trace.record(.filesFetched, files: text.attachments.count)
+                    append(text, report)
+                case .existing:
+                    trace.record(.filesSkipped, files: text.attachments.count)
+                    append(text, nil)
+                case .obsolete:
+                    fail("The source or target changed. Nothing was added.")
+                case .accessRevoked:
+                    fail("Turn on Accessibility to add to the target again.")
+                }
             }
         }
         if scope.everything { return withFiles(frozen) }

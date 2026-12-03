@@ -4,6 +4,7 @@ import { createEventStreamDecoder } from './event-stream.js';
 import { createChatGPTStream } from './chatgpt-stream.js';
 import { mergeConversationStream } from './stream-conversation.js';
 import { toMappingConversation } from './paged-conversation.js';
+import { LIMITS } from './model.js';
 
 /** Observe only data the current ChatGPT page loads itself. Never refresh. The one request it makes
  * on its own is a file's short-lived download link, when the app asks while the user adds the chat.
@@ -11,7 +12,7 @@ import { toMappingConversation } from './paged-conversation.js';
  * start, so other windows and late ports are ignored. This code runs in the page world, though: a
  * hostile page could patch the built-ins it uses and shape what it reports. The app therefore treats
  * every packet as page-controlled, as it treats the page itself. */
-export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
+function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes } = {}) {
   const documentURL = new URL(location.href);
   if (
     documentURL.protocol !== 'https:' ||
@@ -30,45 +31,67 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
     shown = null;
   let lastLocation = location.href;
   const readers = new Set();
-  // The live site loads a long conversation a page at a time as the user scrolls up. Keep every page
-  // this document has loaded per conversation (LRU up to 24), so switching chats and coming back
-  // never discards earlier pages that the user already scrolled to load.
-  // Older pages come from `/conversations/<id>/messages?before=…` with messages and page_info only;
-  // they join the conversation already loaded from `/conversations/<id>` and keep that URL as evidence.
-  const pageStores = new Map();
-  let lastPageId = null;
-  const mergePage = (value, selectedId, url) => {
-    if (!value || typeof value !== 'object' || !Array.isArray(value.messages)) return value;
-    const id = value.conversation_id ?? value.id;
-    const targetId = id ?? selectedId ?? lastPageId;
-    if (!targetId) return value;
-    let entry = pageStores.get(targetId);
-    if (id === undefined && !entry?.tail) return value;
-    if (!entry) {
-      entry = { id: targetId, messages: new Map(), complete: false, tail: null, url: null };
-    } else {
-      pageStores.delete(targetId);
+  const retain = (cache, id, value) => {
+    cache.delete(id);
+    cache.set(id, value);
+    let total = 0;
+    for (const entry of cache.values()) total += entry.bytes;
+    for (const [oldest, entry] of cache) {
+      if (cache.size <= 24 && total <= 3 * maxBytes) break;
+      cache.delete(oldest);
+      total -= entry.bytes;
     }
-    pageStores.set(targetId, entry);
-    lastPageId = targetId;
-    while (pageStores.size > 24) pageStores.delete(pageStores.keys().next().value);
-    if (id !== undefined && (!entry.tail || value.page_info?.has_next_page !== true)) {
-      entry.tail = value;
-      entry.url = url;
-    }
-    for (const message of value.messages)
-      if (message && typeof message.id === 'string') entry.messages.set(message.id, message);
-    if (value.page_info?.has_previous_page === false) entry.complete = true;
-    const messages = [...entry.messages.values()].sort(
-      (a, b) => (a.create_time ?? 0) - (b.create_time ?? 0),
-    );
-    return {
-      ...entry.tail,
-      messages,
-      page_info: { ...entry.tail.page_info, has_previous_page: !entry.complete },
-    };
   };
   const encoder = new TextEncoder();
+  const bytesOf = (value) => encoder.encode(JSON.stringify(value)).byteLength;
+  // An earlier cursor page has no id. Its selected route supplies the id, and the tail owns the evidence URL.
+  const pageStores = new Map();
+  const mergePage = (value, id, url, earlierCursor) => {
+    const previous = pageStores.get(id);
+    const incomingId = value.conversation_id ?? value.id;
+    if (
+      (value.id !== undefined && value.id !== id) ||
+      (value.conversation_id !== undefined && value.conversation_id !== id) ||
+      (!previous && (incomingId === undefined || earlierCursor !== null))
+    )
+      return { value, url };
+    const { messages, ...metadata } = value;
+    const tailPage =
+      earlierCursor === null &&
+      incomingId !== undefined &&
+      (!previous || value.page_info?.has_next_page !== true);
+    const replace = tailPage && value.page_info?.has_previous_page === false;
+    const tail = tailPage ? metadata : previous.tail;
+    const tailBytes = tailPage ? bytesOf(tail) : previous.tailBytes;
+    const prior = replace ? null : previous;
+    const items = new Map(prior?.items);
+    let bytes = tailBytes + (prior ? prior.bytes - prior.tailBytes : 0);
+    if (messages.length >= maxNodes) throw new Error('paged node limit');
+    for (const message of messages) {
+      if (!message || typeof message.id !== 'string') continue;
+      const size = bytesOf(message) + 1;
+      bytes += size - (items.get(message.id)?.size ?? 0);
+      if (bytes > maxBytes || (!items.has(message.id) && items.size + 1 >= maxNodes))
+        throw new Error('paged history limit');
+      items.set(message.id, { message, size });
+    }
+    const complete = prior?.complete || value.page_info?.has_previous_page === false;
+    const responseUrl = tailPage ? url : previous.url;
+    const gaps = new Set(prior?.gaps);
+    if (earlierCursor !== null) gaps.delete(earlierCursor);
+    const overflow = prior?.overflow ?? false;
+    return {
+      value: {
+        ...tail,
+        messages: [...items.values()]
+          .map(({ message }) => message)
+          .sort((a, b) => (a.create_time ?? 0) - (b.create_time ?? 0)),
+        page_info: { ...tail.page_info, has_previous_page: !complete || gaps.size > 0 || overflow },
+      },
+      url: responseUrl,
+      entry: { items, bytes, tail, tailBytes, url: responseUrl, complete, gaps, overflow },
+    };
+  };
   const surface = () => {
     const url = new URL(location.href);
     if (
@@ -135,10 +158,11 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
   const resolveFiles = async (pageUrl, files) => {
     const selected = surface();
     if (!selected?.id || selected.pageUrl !== pageUrl) return;
-    const queue = Array.isArray(files) ? files.slice(0, 200) : [];
+    const count = Array.isArray(files) ? Math.min(files.length, maxFiles) : 0;
+    let index = 0;
     const worker = async () => {
-      while (queue.length && surface()?.pageUrl === pageUrl)
-        await resolveOne(queue.shift(), selected.id, pageUrl);
+      while (index < count && surface()?.pageUrl === pageUrl)
+        await resolveOne(files[index++], selected.id, pageUrl);
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
   };
@@ -204,16 +228,7 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
   const remember = (value, bytes) => {
     const id = cached?.conversation?.conversation_id ?? cached?.conversation?.id;
     const base = id === value.id ? cached : null;
-    recent.delete(value.id);
-    // The base is about the size of the published body.
-    recent.set(value.id, { value, base, bytes: base ? 2 * bytes : bytes });
-    let total = 0;
-    for (const entry of recent.values()) total += entry.bytes;
-    for (const [id, entry] of recent) {
-      if (recent.size <= 24 && total <= 3 * maxBytes) break;
-      recent.delete(id);
-      total -= entry.bytes;
-    }
+    retain(recent, value.id, { value, base, bytes: base ? 2 * bytes : bytes });
   };
   const publish = (value) => {
     const selected = surface();
@@ -780,6 +795,16 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
       return promise;
     // The website can hydrate a new conversation while its answer is streaming.
     // Keep that stream alive and use the GET as its base, never as a final answer.
+    const earlierCursor = requested.pathname.endsWith('/messages')
+      ? requested.searchParams.get('before')
+      : null;
+    const stored = pageStores.get(selected.id);
+    if (earlierCursor !== null && stored) {
+      // Record the gap even if a later request supersedes this one before its response settles.
+      if (earlierCursor.length <= 1024 && (stored.gaps.size < 64 || stored.gaps.has(earlierCursor)))
+        stored.gaps.add(earlierCursor);
+      else stored.overflow = true;
+    }
     const associatedJob = job && !job.finished && job.boundId === selected.id ? job : null;
     // A refetch of the result the app shows posts nothing until its body is known.
     const quiet = !associatedJob && shown?.pageUrl === selected.pageUrl;
@@ -812,11 +837,27 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
           let body = parts.join('');
           if (surface()?.id !== selected.id || sequence !== getSequence || associatedJob?.finished)
             return;
+          let value;
           try {
-            const conversation = toMappingConversation(
-              mergePage(JSON.parse(body), selected.id, response.url),
-            );
-            body = JSON.stringify(conversation);
+            value = JSON.parse(body);
+          } catch {
+            /* The bridge reports invalid JSON. */
+          }
+          let responseUrl = response.url;
+          let bodyBytes;
+          if (value && typeof value === 'object') {
+            const page =
+              !value.mapping && Array.isArray(value.messages)
+                ? mergePage(value, selected.id, responseUrl, earlierCursor)
+                : null;
+            const conversation = page ? toMappingConversation(page.value) : value;
+            if (page) {
+              responseUrl = page.url;
+              body = JSON.stringify(conversation);
+              bodyBytes = encoder.encode(body).byteLength;
+              if (bodyBytes > maxBytes) throw new Error('paged projection limit');
+              if (page.entry) retain(pageStores, selected.id, page.entry);
+            }
             if (
               (conversation.conversation_id ?? conversation.id) === selected.id &&
               conversation.mapping
@@ -824,15 +865,14 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
               cached = { conversation, coverage: 'observed-response', requestMessageIds: [] };
               if (associatedJob && associatedJob === job) associatedJob.base = cached;
             }
-          } catch {
-            /* The core will report unsupported JSON if the user chooses Add. */
           }
           if (!associatedJob)
             publish({
               id: selected.id,
               body,
+              bytes: bodyBytes,
               method: 'GET',
-              responseUrl: pageStores.get(selected.id)?.url ?? response.url,
+              responseUrl,
               capturedAt: new Date().toISOString(),
             });
         } catch {
@@ -912,5 +952,6 @@ export function installPageObserver({ maxBytes = 16 * 1024 * 1024 } = {}) {
 
 /** The extension and browser tests install this same self-contained observer bundle. */
 export function createPageObserverScript(options = {}) {
-  return `(() => {\nconst isInternalMessage = ${isInternalMessage.toString()};\nconst createEventStreamDecoder = ${createEventStreamDecoder.toString()};\nconst createChatGPTStream = ${createChatGPTStream.toString()};\nconst createChatGPTSocketTurn = ${createChatGPTSocketTurn.toString()};\nconst mergeConversationStream = ${mergeConversationStream.toString()};\nconst toMappingConversation = ${toMappingConversation.toString()};\n(${installPageObserver.toString()})(${JSON.stringify(options)});\n})();\n`;
+  const config = { ...options, maxFiles: LIMITS.maxAttachments, maxNodes: LIMITS.maxNodes };
+  return `(() => {\nconst isInternalMessage = ${isInternalMessage.toString()};\nconst createEventStreamDecoder = ${createEventStreamDecoder.toString()};\nconst createChatGPTStream = ${createChatGPTStream.toString()};\nconst createChatGPTSocketTurn = ${createChatGPTSocketTurn.toString()};\nconst mergeConversationStream = ${mergeConversationStream.toString()};\nconst toMappingConversation = ${toMappingConversation.toString()};\n(${installPageObserver.toString()})(${JSON.stringify(config)});\n})();\n`;
 }

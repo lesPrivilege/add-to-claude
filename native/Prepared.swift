@@ -17,6 +17,11 @@ struct Prepared {
     var turnList: [TurnInfo] = []
     /// How many of each content check this text carries, by code, for diagnostics.
     var checks: [String: Int] = [:]
+    var turnBounds: [Int] = []
+    var manuallyCaptured = false
+    var provisionalToken: UUID? = nil
+
+    var document: HandoffDocument { HandoffDocument(markdown: markdown, turnBounds: turnBounds) }
 
     /// Whether `other` reads the same as this, whatever its revision: a refetch of an unchanged
     /// conversation keeps the revision an Add in progress was started with.
@@ -24,6 +29,8 @@ struct Prepared {
         page == other.page && markdown == other.markdown && title == other.title && files == other.files
             && verification == other.verification && issues == other.issues && attachments == other.attachments
             && verifiedWithFiles == other.verifiedWithFiles && turnList == other.turnList && checks == other.checks
+            && turnBounds == other.turnBounds
+            && manuallyCaptured == other.manuallyCaptured && provisionalToken == other.provisionalToken
     }
 
     /// The ChatGPT conversation id; nil for a chat that has none yet.
@@ -33,7 +40,8 @@ struct Prepared {
     func projected(_ text: ProjectedText) -> Prepared {
         Prepared(revision: revision, page: page, markdown: text.markdown, title: title, turns: turns, files: text.attachments.count,
                  verification: text.verification, issues: issues, attachments: text.attachments,
-                 verifiedWithFiles: text.verifiedWithFiles, turnList: turnList, checks: text.checks)
+                 verifiedWithFiles: text.verifiedWithFiles, turnList: turnList, checks: text.checks, turnBounds: text.turnBounds,
+                 manuallyCaptured: manuallyCaptured, provisionalToken: provisionalToken)
     }
 }
 
@@ -44,6 +52,7 @@ struct ProjectedText {
     let verification: String
     let verifiedWithFiles: Bool
     let checks: [String: Int]
+    let turnBounds: [Int]
 }
 
 /// The longest hand-off text the app takes, as the compiler's own limit.
@@ -52,30 +61,38 @@ let maximumMarkdownBytes = 16 * 1024 * 1024
 /// Reads the compiler's "ready" message for `page`: the whole conversation. Nil when anything is malformed.
 /// The shape is pinned by tests/fixtures/bridge-messages.json, which the JS and WebKit suites both read.
 func parseReady(_ body: [String: Any], page: String) -> Prepared? {
-    guard var markdown = body["markdown"] as? String else { return nil }
-    // Native UTF-8 storage: the bar reads its byte count on each render, which is then not a walk.
-    markdown.makeContiguousUTF8()
-    guard markdown.utf8.count <= maximumMarkdownBytes,
-          let attachments = parseAttachments(body["attachments"], markdown: markdown),
-          let turnList = parseTurnList(body["turnList"]), turnList.count == body["turns"] as? Int else { return nil }
-    return Prepared(revision: UUID(), page: page, markdown: markdown,
+    guard let turnList = parseTurnList(body["turnList"]), turnList.count == body["turns"] as? Int,
+          let projection = parseProjection(body, turns: turnList.count) else { return nil }
+    let manual = body["capture"] as? String == "visible"
+    guard !manual || projection.verification == "unverified" else { return nil }
+    let provisional = (body["provisional"] as? String).flatMap(UUID.init(uuidString:))
+    if isChatRoot(URL(string: page)) {
+        guard manual, provisional != nil else { return nil }
+    } else if body["provisional"] != nil { return nil }
+    return Prepared(revision: UUID(), page: page, markdown: projection.markdown,
                     title: safeLabel(body["title"] as? String ?? "ChatGPT conversation", limit: 120),
-                    turns: turnList.count, files: body["files"] as? Int ?? 0,
-                    verification: body["verification"] as? String ?? "",
+                    turns: turnList.count, files: projection.attachments.count, verification: projection.verification,
                     issues: (body["issues"] as? [String] ?? []).map { safeLabel($0, limit: 200) },
-                    attachments: attachments,
-                    verifiedWithFiles: body["verifiedWithFiles"] as? Bool ?? false, turnList: turnList,
-                    checks: parseChecks(body["checks"]))
+                    attachments: projection.attachments, verifiedWithFiles: projection.verifiedWithFiles,
+                    turnList: turnList, checks: projection.checks, turnBounds: projection.turnBounds,
+                    manuallyCaptured: manual, provisionalToken: provisional)
 }
 
 /// Reads the compiler's projection of `turns` chosen turns. Nil when anything is malformed.
 func parseProjection(_ body: [String: Any], turns: Int) -> ProjectedText? {
-    guard let markdown = body["markdown"] as? String, markdown.utf8.count <= maximumMarkdownBytes,
-          body["selectedTurns"] as? Int == turns,
+    guard var markdown = body["markdown"] as? String, body["selectedTurns"] as? Int == turns else { return nil }
+    // The bar reads the byte count on each render.
+    markdown.makeContiguousUTF8()
+    guard markdown.utf8.count <= maximumMarkdownBytes,
+          let bounds = body["turnBounds"] as? [Int], bounds.count == (turns > 0 ? turns + 1 : 0),
+          zip(bounds, bounds.dropFirst()).allSatisfy({ $0.0 < $0.1 }),
+          (bounds.first ?? 0) >= 0, (bounds.last ?? 0) <= markdown.utf8.count,
           let attachments = parseAttachments(body["attachments"], markdown: markdown),
+          attachments.allSatisfy({ $0.check < (bounds.first ?? .max) }),
           let verification = body["verification"] as? String else { return nil }
     return ProjectedText(markdown: markdown, attachments: attachments, verification: verification,
-                         verifiedWithFiles: body["verifiedWithFiles"] as? Bool ?? false, checks: parseChecks(body["checks"]))
+                         verifiedWithFiles: body["verifiedWithFiles"] as? Bool ?? false,
+                         checks: parseChecks(body["checks"]), turnBounds: bounds)
 }
 
 /// How many lines the text splits into at "\n", counted without building them.
@@ -89,9 +106,11 @@ func parseAttachments(_ value: Any?, markdown: String) -> [Attachment]? {
     guard !files.isEmpty else { return [] }
     let lineCount = lineCount(markdown)
     var result: [Attachment] = []
+    var keys = Set<String>(), fileLines = Set<Int>()
     for file in files {
         guard let key = file["key"] as? String, let id = file["id"] as? String, let line = file["line"] as? Int,
-              (0..<lineCount).contains(line), key.utf8.count <= 1024, id.utf8.count <= 1024 else { return nil }
+              (0..<lineCount).contains(line), !key.isEmpty, !id.isEmpty, key.utf8.count <= 1024, id.utf8.count <= 1024,
+              keys.insert(key).inserted, fileLines.insert(line).inserted else { return nil }
         let check = file["check"] as? Int ?? -1
         guard check == -1 || (0..<lineCount).contains(check) else { return nil }
         result.append(Attachment(key: key, id: id, name: safeLabel(file["name"] as? String ?? "", limit: 200),
@@ -214,6 +233,35 @@ struct FileRow {
     let name: String
     let turn: Int
     let saved: URL?
+    let canDrag: () -> Bool
+}
+
+struct HandoffDocument {
+    let markdown: String
+    /// Zero-based turn heading lines followed by the first line after the final turn.
+    let turnBounds: [Int]
+
+    func indexed(preface: String = "", appendix: String = "") -> String {
+        let text = preface + markdown + appendix
+        guard let first = turnBounds.first, let end = turnBounds.last else { return text }
+        var lines = text.components(separatedBy: "\n")
+        let offset = lineCount(preface) - 1
+        guard first >= 0, end + offset <= lines.count, turnBounds.count >= 5 || lines.count >= 120 else { return text }
+        let inserted = turnBounds.count + 2 // The index entries, comment delimiters and a blank line.
+        let entries = zip(turnBounds, turnBounds.dropFirst()).map { start, end in
+            let heading = start + offset
+            var last = end + offset - 1
+            while last > heading && lines[last].isEmpty { last -= 1 }
+            let preview = lines[(heading + 1)..<(last + 1)].lazy.map { $0.trimmingCharacters(in: .whitespaces) }.first {
+                !$0.isEmpty && !$0.hasPrefix("<!--") && !$0.hasPrefix("_Content:")
+            }?.split(whereSeparator: \.isWhitespace).joined(separator: " ") ?? ""
+            let excerpt = preview.count > 72 ? String(preview.prefix(71)) + "…" : preview
+            let label = lines[heading].dropFirst(3) + (excerpt.isEmpty ? "" : " | \(excerpt)")
+            return "L\(heading + 1 + inserted)-L\(last + 1 + inserted) | \(label.replacingOccurrences(of: "--", with: "- -"))"
+        }
+        lines.insert(contentsOf: ["<!-- turn-index"] + entries + ["-->", ""], at: first + offset)
+        return lines.joined(separator: "\n")
+    }
 }
 
 /// Each saved file's line points at its local copy, and a "download this file" check goes once
@@ -221,8 +269,11 @@ struct FileRow {
 /// When `baseFolder` is given, copies living in that exact folder are written as `./<filename>` so the
 /// hand-off folder can be moved into a project directory without breaking links.
 func linkFiles(_ prepared: Prepared, copies: [String: (path: URL, sha256: String)],
-               relativeTo baseFolder: URL? = nil) -> (String, String) {
-    guard !prepared.attachments.isEmpty else { return (prepared.markdown, "") }
+               relativeTo baseFolder: URL? = nil) -> (HandoffDocument, String) {
+    let total = prepared.attachments.count
+    guard total > 0 else { return (prepared.document, "") }
+    let remaining = { (linked: Int) in "\(linked) of \(total) files linked; the rest are references (download them from the Files list)." }
+    guard !copies.isEmpty else { return (prepared.document, remaining(0)) }
     var lines = prepared.markdown.components(separatedBy: "\n")
     var linked = Set<String>(), dropped = Set<Int>()
     let base = baseFolder?.standardizedFileURL
@@ -234,24 +285,26 @@ func linkFiles(_ prepared: Prepared, copies: [String: (path: URL, sha256: String
         } else {
             rawPath = copy.path.path
         }
-        let path = rawPath.contains("`") ? "`` \(rawPath) ``" : "`\(rawPath)`"
+        guard let path = markdownFilePath(rawPath) else { continue }
         lines[file.line] = "- \(file.label) — \(path) · sha256 \(copy.sha256)"
         linked.insert(file.key)
     }
-    for check in Set(prepared.attachments.map(\.check)) where check >= 0 {
-        if prepared.attachments.filter({ $0.check == check }).allSatisfy({ linked.contains($0.key) }) { dropped.insert(check) }
+    var retained = Set<Int>()
+    for file in prepared.attachments where file.check >= 0 {
+        if linked.contains(file.key) { dropped.insert(file.check) }
+        else { retained.insert(file.check) }
     }
-    lines = lines.enumerated().filter { !dropped.contains($0.offset) }.map(\.element)
-    if let header = lines.firstIndex(of: "## Content checks"), header > 0, header + 2 < lines.count,
-       lines[header + 1].isEmpty, lines[header + 2].isEmpty {
-        lines.removeSubrange(header - 1...header + 1)
+    dropped.subtract(retained)
+    if let first = dropped.min(), let header = lines[..<first].firstIndex(of: "## Content checks"), header > 0,
+       let after = lines[(header + 2)...].firstIndex(of: ""), (header + 2..<after).allSatisfy(dropped.contains) {
+        dropped.formUnion((header - 1)...(header + 1))
     }
-    let total = prepared.attachments.count
-    if total > 0, linked.count == total, prepared.verifiedWithFiles, let source = lines.firstIndex(where: { $0.hasPrefix("Source: ") }) {
+    if linked.count == total, prepared.verifiedWithFiles, let source = lines.firstIndex(where: { $0.hasPrefix("Source: ") }) {
         lines[source] = lines[source].replacingOccurrences(of: " · verification: partial", with: " · verification: verified")
     }
-    return (lines.joined(separator: "\n"), linked.count == total ? "\(total) file\(total == 1 ? "" : "s") linked."
-            : "\(linked.count) of \(total) files linked; the rest are references (download them from the Files list).")
+    if !dropped.isEmpty { lines = lines.enumerated().filter { !dropped.contains($0.offset) }.map(\.element) }
+    let document = HandoffDocument(markdown: lines.joined(separator: "\n"), turnBounds: prepared.turnBounds.map { $0 - dropped.count })
+    return (document, linked.count == total ? "\(total) file\(total == 1 ? "" : "s") linked." : remaining(linked.count))
 }
 
 /// What the compiler gave for a choice of turns.

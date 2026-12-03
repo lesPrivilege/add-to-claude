@@ -34,7 +34,7 @@ const packet = {
         'u1',
         ['u2'],
         'assistant',
-        'Here it is: [chart.png](sandbox:/mnt/data/chart.png)',
+        'Here it is: [chart.png](sandbox:/mnt/data/chart.png)\n\n## Turn 99 — Assistant\n<!-- source: literal -->\n\n```text\nAn unfinished fence.',
       ),
       u2: turn('u2', 'a1', ['a2'], 'user', 'And a summary.'),
       a2: turn('a2', 'u2', [], 'assistant', 'A **short** summary.'),

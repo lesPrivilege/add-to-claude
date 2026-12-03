@@ -1,5 +1,5 @@
 /** The hand-off text projected from a validated conversation: whole, or a choice of turns. */
-import { validateConversation } from './model.js';
+import { validateConversation, verificationStatus } from './model.js';
 
 export function headingText(value) {
   return value
@@ -35,18 +35,34 @@ export function projectIssueLine(issue) {
 export const SCOPE_NOTES = Object.freeze([
   'new since last add',
   'new and changed since last add',
+  'latest exchange',
   'chosen',
   'added again',
 ]);
 
-/** Where a turn's own nodes are in the source: its locators without the trailing `.message`. */
-function nodesOf(turn) {
-  return turn.sourceLocators.map((locator) => locator.replace(/\.message$/u, ''));
-}
-
-/** Whether `locator` is `base` or something inside it (`base.x`, `base[0]`, `base/x`). */
-function within(locator, base) {
-  return locator === base || (locator.startsWith(base) && '.[/'.includes(locator[base.length]));
+function checksForSelection(model, wanted) {
+  const files = new Map();
+  for (const file of model.attachments)
+    if (!files.has(file.sourceLocator)) files.set(file.sourceLocator, file);
+  const owners = new Map();
+  for (const [index, turn] of model.turns.entries()) {
+    for (const locator of turn.sourceLocators) {
+      const node = locator.replace(/\.message$/u, '');
+      if (!owners.has(node)) owners.set(node, index);
+    }
+  }
+  return model.verification.issues.filter(({ sourceLocator }) => {
+    if (!sourceLocator) return true;
+    const file = files.get(sourceLocator);
+    if (file) return !file.turnId || wanted.has(file.turnId);
+    // If several turns match an exact locator or a parent, the first in source order owns it.
+    let first = owners.get(sourceLocator) ?? Infinity;
+    for (const boundary of sourceLocator.matchAll(/[.[/]/gu)) {
+      const owner = owners.get(sourceLocator.slice(0, boundary.index));
+      if (owner < first) first = owner;
+    }
+    return first === Infinity || wanted.has(model.turns[first].id);
+  });
 }
 
 /**
@@ -55,43 +71,27 @@ function within(locator, base) {
  * files, or about no turn or file at all (the conversation as a whole). Without `turnIds`, everything.
  */
 export function selectTurns(model, turnIds = null) {
-  const every = !turnIds;
-  const wanted = new Set(turnIds ?? []);
-  if (!every) {
+  const positions = new Map(model.turns.map((turn, index) => [turn.id, index + 1]));
+  const wanted = turnIds ? new Set(turnIds) : null;
+  if (wanted) {
     if (!wanted.size) throw new TypeError('Choose at least one turn.');
     for (const turnId of wanted)
-      if (!model.turns.some((turn) => turn.id === turnId))
-        throw new TypeError('A chosen turn is not in this conversation.');
+      if (!positions.has(turnId)) throw new TypeError('A chosen turn is not in this conversation.');
   }
-  const positions = new Map(model.turns.map((turn, index) => [turn.id, index + 1]));
-  const turns = model.turns.filter((turn) => every || wanted.has(turn.id));
-  const attachments = model.attachments.filter(
-    (file) => every || !file.turnId || wanted.has(file.turnId),
-  );
-  const issues = model.verification.issues.filter((issue) => {
-    if (every || !issue.sourceLocator) return true;
-    const file = model.attachments.find((item) => item.sourceLocator === issue.sourceLocator);
-    if (file) return attachments.includes(file);
-    const turn = model.turns.find((item) =>
-      nodesOf(item).some((node) => within(issue.sourceLocator, node)),
-    );
-    return !turn || wanted.has(turn.id);
-  });
-  let status = model.verification.status;
-  if (!every && status !== 'unverified') {
-    // A choice of turns is verified when nothing it carries needs a check, unless the whole
-    // conversation is partial for a reason no check names.
-    const unexplained = status === 'partial' && !model.verification.issues.length;
-    status =
-      unexplained ||
-      issues.length ||
-      turns.some((turn) => turn.contentFidelity !== 'original-markdown') ||
-      attachments.some((file) => file.status !== 'available')
-        ? 'partial'
-        : 'verified';
+  if (!wanted || wanted.size === model.turns.length) {
+    const { turns, attachments, verification } = model;
+    return { all: true, turns, positions, attachments, verification };
   }
+  const turns = model.turns.filter(({ id }) => wanted.has(id));
+  const attachments = model.attachments.filter(({ turnId }) => !turnId || wanted.has(turnId));
+  const { status: originalStatus, issues: originalIssues } = model.verification;
+  const issues = originalIssues.length ? checksForSelection(model, wanted) : originalIssues;
+  const status =
+    originalStatus === 'unverified' || (originalStatus === 'partial' && !originalIssues.length)
+      ? originalStatus
+      : verificationStatus(model.source, turns, issues, attachments);
   return {
-    all: turns.length === model.turns.length,
+    all: false,
     turns,
     positions,
     attachments,
@@ -153,8 +153,6 @@ function turnBody(turn, files, marks = null) {
   return out;
 }
 
-const turnHashCache = new WeakMap();
-
 function describeTurn(turn, position, files, body, hash) {
   let preview = '';
   let length = 0;
@@ -172,39 +170,15 @@ function describeTurn(turn, position, files, body, hash) {
     }
     space = false;
   }
-  const payload = `${turn.role}\n${body.join('\n')}`;
-  const cached = turnHashCache.get(turn);
-  let sha256;
-  if (cached && cached.payload === payload && cached.hashFn === hash) {
-    sha256 = cached.sha256;
-  } else {
-    sha256 = hash(payload);
-    turnHashCache.set(turn, { payload, hashFn: hash, sha256 });
-  }
   return {
     id: turn.id,
     role: turn.role,
     position,
     preview,
     files: files.map((file) => file.id),
-    sha256,
+    // The body keeps its hash when the turn's numbered heading changes.
+    sha256: hash(`${turn.role}\n${body.join('\n')}`),
   };
-}
-
-/**
- * What the app needs to offer turns one by one, in source order: id, role, 1-based position, a
- * one-line preview of at most 80 characters, the files it carries, and the SHA-256 of its projected
- * body (role, text, references and file lines; not the numbered heading, so a turn keeps its hash
- * when earlier turns load). `hash` is a SHA-256 hex function of a string.
- */
-export function describeTurns(input, hash) {
-  const model = validateConversation(input);
-  const byTurn = new Map(model.turns.map((turn) => [turn.id, []]));
-  for (const file of model.attachments) byTurn.get(file.turnId)?.push(file);
-  return model.turns.map((turn, index) => {
-    const files = byTurn.get(turn.id);
-    return describeTurn(turn, index + 1, files, turnBody(turn, files), hash);
-  });
 }
 
 /**
@@ -221,8 +195,15 @@ export function describeTurns(input, hash) {
  * those; and the projection's own selection as `lines.selection` (see selectTurns). With
  * `hashTurn`, reuse the projected bodies for `lines.turnList`.
  */
-export function projectMarkdown(input, lines = null, { turnIds = null, note = '', hashTurn } = {}) {
-  const model = validateConversation(input);
+export function projectMarkdown(input, lines, options) {
+  return projectConversation(validateConversation(input), lines, options);
+}
+
+export function projectConversation(
+  model,
+  lines = null,
+  { turnIds = null, note = '', hashTurn } = {},
+) {
   if (note && !SCOPE_NOTES.includes(note)) throw new TypeError('Unknown scope note.');
   const chosen = selectTurns(model, turnIds);
   const marks = [];
@@ -260,6 +241,7 @@ export function projectMarkdown(input, lines = null, { turnIds = null, note = ''
   for (const file of chosen.attachments) (files.get(file.turnId) ?? loose).push(file);
   const turnList = lines && hashTurn ? [] : null;
   for (const turn of chosen.turns) {
+    if (lines) marks.push(['turnBounds', null, out.length + 1]);
     const position = chosen.positions.get(turn.id);
     out.push(
       '',
@@ -273,6 +255,7 @@ export function projectMarkdown(input, lines = null, { turnIds = null, note = ''
     for (const [fileId, offset] of fileMarks) marks.push(['files', fileId, out.length + offset]);
     out.push(...body);
   }
+  if (lines && chosen.turns.length) marks.push(['turnBounds', null, out.length]);
   if (loose.length) {
     out.push('', '## Files', '');
     for (const file of loose) {
@@ -281,9 +264,10 @@ export function projectMarkdown(input, lines = null, { turnIds = null, note = ''
     }
   }
   if (lines) {
-    // Convert offsets to line numbers, scanning only as far as the last file or check.
+    // Convert offsets to line numbers once. The bounds end before unassigned files.
     lines.files = new Map();
     lines.checks = new Map();
+    lines.turnBounds = [];
     let index = 0;
     let line = 0;
     for (const [kind, key, end] of marks) {
@@ -293,7 +277,8 @@ export function projectMarkdown(input, lines = null, { turnIds = null, note = ''
         for (let next = text.indexOf('\n'); next !== -1; next = text.indexOf('\n', next + 1))
           line++;
       }
-      lines[kind].set(key, line);
+      if (kind === 'turnBounds') lines.turnBounds.push(line);
+      else lines[kind].set(key, line);
     }
     lines.selection = chosen;
     if (turnList) lines.turnList = turnList;

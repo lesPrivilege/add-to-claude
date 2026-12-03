@@ -28,15 +28,16 @@ Today the source is ChatGPT. The destination can be any app with a text box, or 
 - **The panel.** Click the menu-bar icon and ChatGPT opens under it, with its own login that survives restarts. Hiding the panel keeps the page, so a reply keeps streaming. Unless you pin it, the panel hides when you click into another app; a file dragged from Finder onto the chat keeps it open.
 - **The bar.** Under the chat, a thin bar shows the open conversation (turns, files and verification), Preview, Copy and Save, the files list, a picker of open windows, and **Add to {app}**.
 - **Capture.** While a reply runs, the bar keeps the previous capture for that conversation. When ChatGPT's reply control disappears and the page settles, the visible reply can appear as Unverified while the app waits for the final network response. An already rendered page can also supply a capture without reloading. If a connection fails, a valid network prefix can appear as Partial. Known smart UI source is kept as fenced text, with source links under References.
-- **Retry Capture.** If the bar shows **Conversation unavailable**, use **Retry Capture** to read the current page again without reloading. It can recover text that has already rendered. If the reply is still running, try again once it finishes.
+- **Capture Visible.** Use rendered text while a reply is running, including in a new chat before ChatGPT assigns an address. The bar marks it **Unverified**. A new-chat snapshot belongs to the current first prompt, and a later network capture can replace it. **Retry Capture** rechecks the settled page after **Conversation unavailable**.
+- **Copy Latest.** Copy the most recent prompt and its assistant turns directly from the bar before granting Accessibility. With Accessibility enabled, Option-click the Copy icon or choose **Copy Latest Exchange** from its context menu.
 - **Export Visible Chat.** The camera button saves Markdown and the visible portions of images, canvas content and supported visuals that map to a captured turn. A reply can still be running. The Markdown links to the PNGs by turn.
 - **Downloaded files.** Use ChatGPT or Space's Download or Export, then open **Downloaded files…** in the panel header. In a chat, choose **Include in hand-off** next to the exact file. Use **Choose Local File…** for a file saved in another browser. Files up to 25 MiB can be selected for the current session.
 - **Add.**
   - Files first: the conversation's files are downloaded into a folder for that conversation.
-  - Then the text: every turn, with its role, original Markdown, references and each file's local path and SHA-256, goes into the end of the chosen message box.
+  - By default, Add writes the selected turns, original Markdown, references, file paths and hashes to a local Markdown file and appends an `@"…"` mention to the draft. Use **Paste full text** in the scope menu to append the Markdown itself.
   - A chat app's message box cannot open those paths. Drag a saved file from the files list into it, as from Finder; Add never attaches files itself.
   - The target app is not brought forward, and nothing is sent. An app that ignores Accessibility writes (Claude for Mac, for one) gets a paste: ⌘V sent to that app alone, and the clipboard is restored once the paste reaches the draft. Terminals work differently; see [Terminals](#terminals).
-- **Turn scope.** A small menu left of Add shows what Add will put in: "All · 42", "New · 6" or "3 selected". It picks by itself (Auto), and you can override it for one Add.
+- **Turn scope.** The menu left of Add shows the next hand-off's scope. Auto chooses All or New. Choose **Latest exchange** to include the most recent prompt and the assistant turns that follow it, or **Choose turns…** to pick manually. **Use Existing Files for This Add** skips new downloads. If Add is already waiting, **Add with Existing Files** continues with the copies saved so far and keeps the rest as references. Requested downloads can finish separately.
 - **Settings** (⌘,) opens in the panel's place; closing it brings the panel back. It includes open at login, show at launch, keep the panel open, a shortcut to show the panel, start with the last window, download files on Add, the files folder, the apps Add pastes into, what Add remembers and for how long, reloading ChatGPT, clearing the web cache (the sign-in is kept), a diagnostics export without message text, Accessibility status, the version and signature, and sign out.
 
 ### Adding again and choosing turns
@@ -50,7 +51,7 @@ Today the source is ChatGPT. The destination can be any app with a text box, or 
   - **Stop continuing** undoes it. It also ends by itself when the window closes or its title changes.
 - **Switching back.** Each target conversation keeps its own progress, so going back to an earlier one picks up where that one left off.
 - **Adding again.**
-  - If nothing is new, or you click Add on exactly what you just added, the bar asks "Add again?" first. Nothing is inserted twice by accident.
+  - If nothing is new, or you click Add on exactly what you just added, the bar asks "Add again?" first. A new capture or a change to the target or scope clears that confirmation.
   - If the app took the text but it could not be read back exactly, the bar says **Could not confirm** and asks whether it is in the draft. Only a confirmed Add counts as added.
 - **Choosing turns.**
   - **Choose turns…** lists every turn with its role, number, a short preview and its files; turns already added are marked "added".
@@ -70,9 +71,9 @@ A terminal may be showing a shell rather than an agent, so it never receives the
 ### Privacy
 
 - It reads only the conversation the page has loaded.
-- The prepared conversation is held in memory. It reaches the disk only when you Save it, or as the hand-off file Add writes for a terminal (see [Terminals](#terminals)). When Add pastes into an app and cannot confirm it, the text stays on the clipboard so you can paste it yourself.
+- The prepared conversation is held in memory. **Save** and file-path delivery write a local Markdown file. When Add pastes into an app and cannot confirm it, the text stays on the clipboard so you can paste it yourself.
 - To get a file, it asks the page for the file's download link through the page's own session. The session token never leaves the page.
-- What stays on disk: the panel's ChatGPT login (WebKit's own data), your settings, the files you download, in the folder you choose, and the hand-off files for terminals, each until it is a day old and the app starts or the panel opens.
+- What stays on disk is the panel's ChatGPT login (WebKit's own data), your settings, the files you download to the folder you choose, and local hand-off files. Add removes a hand-off file once it is a day old when the app starts or the panel opens. Your edits to a file are preserved.
 - **What Add remembers** is the one other thing it writes, to `~/Library/Application Support/add-to-claude/`.
   - `delivery-log.json` holds which turns went into which identified conversation: the source and target conversation ids, message ids, positions, content hashes, file keys, states and times. It never holds message text.
   - `saved-files.json` holds where Add saved each file and its SHA-256, so a later Add reuses the copy while its bytes are unchanged.
@@ -84,13 +85,13 @@ A terminal may be showing a shell rather than an agent, so it never receives the
 
 > Add to Claude is an independent tool, not affiliated with or approved by OpenAI or Anthropic. It reads the ChatGPT page you have open through your own session; check that this fits the terms that apply to your account.
 
-0.8.1 is a technical beta, published as a pre-release, for Apple silicon Macs on macOS 14 or later. It uses the author's local signing certificate. macOS asks for approval on first launch.
+0.9.0 is a technical beta, published as a pre-release, for Apple silicon Macs on macOS 14 or later. It uses the author's local signing certificate. macOS asks for approval on first launch.
 
-1. Download `add-to-claude-0.8.1.zip` from [Releases](https://github.com/lesPrivilege/add-to-claude/releases), check its SHA-256 against the release notes, unzip it and move **Add to Claude** to Applications.
+1. Download `add-to-claude-0.9.0.zip` from [Releases](https://github.com/lesPrivilege/add-to-claude/releases), check its SHA-256 against the release notes, unzip it and move **Add to Claude** to Applications.
 2. Open it. macOS refuses the first time; go to System Settings → Privacy & Security, choose **Open Anyway** for Add to Claude, and confirm.
 3. Sign in to ChatGPT in the panel, then choose **Allow…** in the bar for Accessibility (step 2 of [Building and setting up](#building-and-setting-up)). Later releases signed with the same certificate keep that permission.
 
-From 0.8.0 on, updates arrive by themselves: Add to Claude checks once a day, downloads a new version and installs it when you quit. While one is downloading, and once it is ready, the panel's header says so; **Relaunch to Update** there installs it now. Checks pause until a ready update is installed. No window pops up for a scheduled check. **Check for Updates…** is in the menu of the menu-bar icon (right-click). An earlier version is replaced by hand, once.
+Install 0.9.0 manually from the release archive. The Sparkle feed continues to offer 0.8.1. For releases carried by the feed, the panel header shows download progress and offers **Relaunch to Update** when ready. **Check for Updates…** is available in the menu-bar icon's context menu.
 
 ### Building and setting up
 
@@ -157,15 +158,16 @@ Add to Claude 把这个按钮找了回来，并让它能去更多地方。聊天
 - **面板。** 点击菜单栏图标，ChatGPT 在图标下方展开；登录状态独立于浏览器，重启后仍在。收起面板不会丢掉页面，正在生成的回复会继续。除非固定，点进其他应用时面板会自动收起；从访达把文件拖到聊天里时面板保持打开。
 - **底栏。** 聊天下方的细栏显示当前对话（轮数、文件和验证状态），提供 Preview、Copy、Save、文件列表、已打开窗口的选择器，以及 **Add to {应用}**。
 - **捕获。** 回复生成期间，底栏保留同一会话的上次捕获。ChatGPT 的停止按钮消失且页面稳定后，即使最终网络回复还没到，底栏也可先提供标为 Unverified 的可见内容。重新打开已经渲染的页面时也可以直接捕获。连接中断后，有效的网络前缀可标为 Partial。已识别的智能 UI 源码保留在代码块里，来源链接列在 References。
-- **重试捕获。** 底栏显示 **Conversation unavailable** 时，点 **Retry Capture** 就能在原页面重新读取已渲染的对话，无需刷新。如果回复仍在生成，等它结束后再试。
+- **捕获可见文字。** 回复仍在生成时，可以点 **Capture Visible**。首轮对话还没有地址时也可用，快照绑定当前第一条提问并标为 **Unverified**。后续的网络捕获可以更新它。底栏显示 **Conversation unavailable** 时，可用 **Retry Capture** 重新读取稳定后的页面。
+- **复制最近一轮。** 未授予辅助功能权限时，可直接点 **Copy Latest** 复制最近一次提问及其后的助手回复。启用辅助功能后，可以按住 Option 点击复制图标，或从它的右键菜单选择 **Copy Latest Exchange**。
 - **导出可见对话。** 相机按钮保存 Markdown，以及能映射到轮次的可见图片、画布和受支持的图形裁片。生成途中也可以导出。Markdown 按轮次链接到对应的 PNG。
 - **已下载文件。** 在 ChatGPT 或 Space 点击下载或导出，再打开顶栏的 **Downloaded files…**。回到对话后，勾选确切文件的 **Include in hand-off**。若文件已由其他浏览器保存，点击 **Choose Local File…**。单个不超过 25 MiB 的文件可在当前会话期间选入交接。
 - **Add。**
   - 先处理文件：对话中的文件下载到这段对话专属的文件夹。
-  - 再写入文字：每一轮连同角色、原始 Markdown、引用，以及每个文件的本地路径和 SHA-256，追加到所选输入框的末尾。
+  - Add 默认把所选轮次、原始 Markdown、引用、文件路径和 SHA-256 写入本地 Markdown 文件，再把一行 `@"…"` 引用追加到草稿。要直接追加 Markdown，可在轮次范围菜单里选 **Paste full text**。
   - 聊天应用的输入框读不了这些路径。可从文件列表把已保存的文件拖进去，就像从访达拖一样；Add 本身从不附加文件。
   - 目标应用不会被切到前台，也不会发送任何内容。不接受辅助功能写入的应用（例如 Claude for Mac）改用粘贴：只向该应用发送 ⌘V，粘贴进入草稿后恢复剪贴板。终端的做法不同，见[终端](#终端)。
-- **轮次范围。** Add 左边的小菜单显示这次会放进去什么：「All · 42」「New · 6」或「3 selected」。它会自动选择（Auto），你也可以只为这一次 Add 改选。
+- **轮次范围。** Add 左边的小菜单显示本次交接范围。Auto 会选全部或新增轮次。**Latest exchange** 只带上最近一次提问及其后的助手轮次，**Choose turns…** 可手动挑选。用 **Use Existing Files for This Add** 可以跳过新下载。若已在等待，点 **Add with Existing Files** 即可用已保存的副本继续，其余附件保留为引用。已请求的下载可以随后完成。
 - **设置**（⌘,）在面板的位置打开，关闭后回到面板。其中有：登录时打开、启动时显示面板、保持面板常开、显示面板的快捷键、默认使用上次的窗口、Add 时下载文件、文件夹位置、Add 改用粘贴的应用、记住添加过什么以及保留多久、重新载入 ChatGPT、清除网页缓存（保留登录）、导出不含消息正文的诊断信息、辅助功能权限状态、版本与签名，以及退出登录。
 
 ### 再次添加与选择轮次
@@ -179,7 +181,7 @@ Add to Claude 把这个按钮找了回来，并让它能去更多地方。聊天
   - **Stop continuing** 可以撤销。窗口关闭或标题改变时，它也会自动结束。
 - **切回之前的目标。** 每个目标对话各自记录进度，回到之前的对话，会从上次停下的地方继续。
 - **再次添加。**
-  - 如果没有新内容，或者你对刚添加过的同一范围再点 Add，底栏会先问「Add again?」，不会无意中重复插入。
+  - 如果没有新内容，或者你对刚添加过的同一范围再点 Add，底栏会先问「Add again?」。捕获更新、目标切换或轮次范围改变时，旧的确认会清除。
   - 如果目标应用收下了文字但无法逐字读回，底栏会显示 **Could not confirm**，并问你草稿里是否已有。只有确认过的才算已添加。
 - **选择轮次。**
   - **Choose turns…** 列出每一轮的角色、序号、简短预览和文件；已添加的标为「added」。
@@ -199,9 +201,9 @@ Add to Claude 把这个按钮找了回来，并让它能去更多地方。聊天
 ### 隐私
 
 - 只读取页面已经加载的对话。
-- 整理好的对话保存在内存里；只有你用 Save 保存时，或 Add 给终端写交接文件时，才会写到磁盘（见[终端](#终端)）。Add 改用粘贴而无法确认时，文字会留在剪贴板上，方便你手动粘贴。
+- 整理好的对话保存在内存里。使用 **Save** 或以文件路径交接时，才会写入本地 Markdown。Add 改用粘贴而无法确认时，文字会留在剪贴板上，方便你手动粘贴。
 - 下载文件时，通过页面自己的会话向页面请求下载链接，会话令牌不会离开页面。
-- 留在磁盘上的只有：面板的 ChatGPT 登录数据（WebKit 自身保存）、你的设置、你下载到所选文件夹里的文件，以及给终端的交接文件；交接文件满一天后，在应用启动或面板打开时删除。
+- 磁盘上保留面板的 ChatGPT 登录数据（由 WebKit 保存）、设置、下载到所选文件夹里的文件和本地交接文件。交接文件满一天后，Add 会在启动或打开面板时清理。你编辑过的文件会保留。
 - **Add 记住的内容**是它唯一另外写入的东西，位于 `~/Library/Application Support/add-to-claude/`。
   - `delivery-log.json` 记录哪些轮次进入了哪个已识别的对话：来源和目标对话的 ID、消息 ID、位置、内容哈希、文件键、状态和时间，从不保存消息正文。
   - `saved-files.json` 记录 Add 把每个文件存在哪里及其 SHA-256，之后再 Add 时只要文件内容未变就直接复用。
@@ -213,13 +215,13 @@ Add to Claude 把这个按钮找了回来，并让它能去更多地方。聊天
 
 > Add to Claude 是独立工具，与 OpenAI 或 Anthropic 无关联，也未获其认可。它通过你自己的会话读取你打开的 ChatGPT 页面；请自行确认这符合你账号适用的条款。
 
-0.8.1 是面向 Apple 芯片 Mac（macOS 14 或更高版本）的技术测试版，以 pre-release 形式发布。它用作者的本地证书签名，首次打开时 macOS 会要求确认。
+0.9.0 是面向 Apple 芯片 Mac（macOS 14 或更高版本）的技术测试版，以 pre-release 形式发布。它用作者的本地证书签名，首次打开时 macOS 会要求确认。
 
-1. 从 [Releases](https://github.com/lesPrivilege/add-to-claude/releases) 下载 `add-to-claude-0.8.1.zip`，与发布说明核对 SHA-256，解压后把 **Add to Claude** 移到“应用程序”。
+1. 从 [Releases](https://github.com/lesPrivilege/add-to-claude/releases) 下载 `add-to-claude-0.9.0.zip`，与发布说明核对 SHA-256，解压后把 **Add to Claude** 移到“应用程序”。
 2. 打开它。第一次会被拒绝；到系统设置 → 隐私与安全性，为 Add to Claude 选择 **仍要打开**，再确认。
 3. 在面板里登录 ChatGPT，然后点击底栏的 **Allow…** 开启辅助功能（见「构建与设置」第 2 步）。之后用同一证书签名的版本会保留这项授权。
 
-从 0.8.0 起更新会自动到来：每天检查一次，下载新版本，在你退出时安装。下载中和下载好之后，面板顶栏会显示；点那里的 **Relaunch to Update** 立即安装。已下载好的更新装上之前不再检查。定时检查不弹窗口。菜单栏图标的右键菜单里有 **Check for Updates…**。更早的版本需要手动替换一次。
+0.9.0 请从发布页手动安装。Sparkle 更新源继续提供 0.8.1。通过更新源提供的版本会在顶栏显示下载进度，下载后可点 **Relaunch to Update**。菜单栏图标的右键菜单里有 **Check for Updates…**。
 
 ### 构建与设置
 

@@ -105,9 +105,11 @@ function sourceLines(message, index) {
     kinds.set(line, (kinds.get(line) ?? 0) + 1);
   }
   const lines = [...kinds].map(([line, count]) => `${line} x${count}`);
-  const parts = Array.isArray(message.content?.parts) ? message.content.parts : [];
-  const text = parts.filter((part) => typeof part === 'string').join('\n\n');
-  const { images } = readableMarkdown(text);
+  const parts = Array.isArray(message.content?.parts)
+    ? message.content.parts.filter((part) => typeof part === 'string')
+    : [];
+  if (!parts.some((part) => part.includes('<AsyncImage'))) return lines;
+  const { images } = readableMarkdown(parts.join('\n\n'));
   if (images.length) {
     const { sourceById } = citationSources(metadata, '');
     const resolved = images.filter((ref) => sourceById.has(ref)).length;
@@ -124,7 +126,10 @@ function sourceLines(message, index) {
  */
 export function describeShape(body) {
   const raw = JSON.parse(body);
-  const conversation = toMappingConversation(raw?.conversation ?? raw);
+  return describeConversationShape(toMappingConversation(raw?.conversation ?? raw));
+}
+
+export function describeConversationShape(conversation) {
   const mapping = conversation?.mapping;
   if (!mapping || typeof mapping !== 'object') return ['no mapping'];
   const path = [];

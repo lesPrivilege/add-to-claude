@@ -26,7 +26,7 @@ const encoder = new TextEncoder();
 /** Return only selection metadata. No turn text, attachment data, or whole-export archive escapes this function. */
 export function listConversations(raw) {
   return readExport(raw).map((conversation, index) => {
-    const { leafIds, currentNode, issues } = graphInfo(conversation, index);
+    const { leafIds, currentNode, issues } = graphInfo(conversation, `conversations[${index}]`);
     return {
       id: conversation.id ?? conversation.conversation_id,
       title: titleOf(conversation),
@@ -47,8 +47,21 @@ export function importConversation(raw, id, leafId) {
   const conversations = readExport(raw);
   const index = conversations.findIndex((item) => (item.id ?? item.conversation_id) === id);
   if (index < 0) throw new TypeError('Selected conversation was not found in this export.');
-  const conversation = conversations[index];
-  const graph = graphInfo(conversation, index);
+  return importBranch(
+    conversations[index],
+    {
+      type: 'chatgpt-export',
+      id,
+      url: `https://chatgpt.com/c/${encodeURIComponent(id)}`,
+      locator: `conversations[${index}]`,
+    },
+    leafId,
+  );
+}
+
+/** Normalize a selected graph from either adapter. `readExport` has checked its envelope. */
+export function importBranch(conversation, source, leafId, coverageIssues = []) {
+  const graph = graphInfo(conversation, source.locator);
   let selectedLeaf = leafId ?? graph.currentNode;
   let selection =
     leafId !== undefined ? 'explicit' : graph.currentNode ? 'current-node' : 'single-path';
@@ -63,7 +76,7 @@ export function importConversation(raw, id, leafId) {
     throw new TypeError(
       'Selected branch is not a leaf or the exported current node. Choose one of the listed branches.',
     );
-  const { path, issues } = walk(conversation, selectedLeaf, index);
+  const { path, issues } = walk(conversation, selectedLeaf, source.locator);
   issues.push(...graph.issues);
   const lastVisibleTurnId = path.findLast(({ node }) => isTurn(node))?.id;
   const turns = [];
@@ -77,7 +90,7 @@ export function importConversation(raw, id, leafId) {
     issues.push({ code, message, ...(sourceLocator ? { sourceLocator } : {}) });
   const { list: attachments, add: addAttachment } = attachmentList(issue);
   for (const { id: nodeId, node } of path) {
-    const base = locator(index, nodeId);
+    const base = locator(source.locator, nodeId);
     if (node.message === null || node.message === undefined) {
       if (node.parent !== null || node.message !== null)
         issue(
@@ -315,14 +328,12 @@ export function importConversation(raw, id, leafId) {
       'no-turns',
       'No user or assistant text turns were recovered. Choose another branch or re-export the conversation.',
     );
+  issues.push(...coverageIssues);
   return validateConversation({
     schemaVersion: 1,
     source: {
-      type: 'chatgpt-export',
-      id,
+      ...source,
       title: titleOf(conversation),
-      url: `https://chatgpt.com/c/${encodeURIComponent(id)}`,
-      locator: `conversations[${index}]`,
       ...(excludedMessages ? { excludedMessages } : {}),
     },
     turns,

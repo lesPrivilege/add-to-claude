@@ -67,15 +67,24 @@ import WebKit
                                 messageId: "a2", line: 19, check: 7)]
         let prepared = Prepared(revision: UUID(), page: "https://chatgpt.com/c/two", markdown: markdown, title: "Charts", turns: 4,
                                 files: 2, verification: "partial", issues: [], attachments: files, verifiedWithFiles: true)
-        let one = linkFiles(prepared, copies: ["1:a": (URL(fileURLWithPath: "/f/chart.png"), "aa")]).0
+        let one = linkFiles(prepared, copies: ["1:a": (URL(fileURLWithPath: "/f/chart.png"), "aa")]).0.markdown
         check(one.contains("- chart.png — `/f/chart.png` · sha256 aa") && one.contains("- chart.png — download-needed")
               && one.contains("## Content checks") && one.contains("verification: partial"),
               "one of two same-name files linked keeps the other reference and the check")
         let both = linkFiles(prepared, copies: ["1:a": (URL(fileURLWithPath: "/f/chart.png"), "aa"),
-                                                "2:b": (URL(fileURLWithPath: "/f/chart 2.png"), "bb")]).0
+                                                "2:b": (URL(fileURLWithPath: "/f/chart 2.png"), "bb")]).0.markdown
         check(both.contains("`/f/chart.png` · sha256 aa") && both.contains("`/f/chart 2.png` · sha256 bb")
               && !both.contains("Content checks") && both.contains("verification: verified")
               && !both.contains("\n\n\n"), "both linked: each its own copy, the check gone, verified")
+
+        let userHeading = Prepared(revision: UUID(), page: prepared.page,
+                                   markdown: "# Charts\n\n## Turn 1 — User\n\n## Content checks\n\n\n- chart.png — download-needed\n",
+                                   title: "Charts", turns: 1, files: 1, verification: "partial", issues: [],
+                                   attachments: [Attachment(key: "chart", id: "chart", name: "chart.png", label: "chart.png",
+                                                            turn: 1, messageId: "m1", line: 7, check: -1)], verifiedWithFiles: false)
+        let linked = linkFiles(userHeading, copies: ["chart": (URL(fileURLWithPath: "/f/with``ticks.png"), "aa")]).0.markdown
+        check(linked.contains("## Content checks\n\n\n- chart.png — ``` /f/with``ticks.png ```"),
+              "fixing a file link preserves the user's heading and fences a path containing backticks")
     }
 
     /// tests/fixtures/bridge-messages.json: what the compiler sends (tests/bridge.test.js checks that side).
@@ -89,6 +98,17 @@ import WebKit
         check(prepared?.turns == 4 && prepared?.attachments.count == 1 && prepared?.turnList.count == 4
               && prepared?.checks == ["attachment-download-needed": 1] && prepared?.markdown == ready["markdown"] as? String,
               "the app accepts the compiler's ready message whole")
+        if let prepared, let file = prepared.attachments.first {
+            let document = linkFiles(prepared, copies: [file.key: (URL(fileURLWithPath: "/f/chart.png"), "aa")]).0
+            let lines = document.indexed(preface: "# Images\n\n").components(separatedBy: "\n")
+            let entries = lines.filter { $0.hasPrefix("L") && $0.contains(" | Turn ") }
+            let headings = entries.compactMap { entry -> String? in
+                guard let first = Int(entry.dropFirst().prefix(while: \.isNumber)), lines.indices.contains(first - 1) else { return nil }
+                return lines[first - 1]
+            }
+            check(headings == ["## Turn 1 — User", "## Turn 2 — Assistant", "## Turn 3 — User", "## Turn 4 — Assistant"],
+                  "the index skips literal headings, survives an unfinished fence and stays aligned after checks are removed and a preface is added")
+        }
         let text = parseProjection(result, turns: chosen.count)
         check(text?.attachments.first?.messageId == "a1" && text?.markdown == result["markdown"] as? String,
               "and its projection of chosen turns")
@@ -109,6 +129,18 @@ import WebKit
             files[0]["line"] = 10_000
             body["attachments"] = files
         }, "a file line outside the text is refused")
+        check(refused { body in
+            let file = (body["attachments"] as! [[String: Any]])[0]
+            var duplicate = file
+            duplicate["line"] = 1
+            body["attachments"] = [file, duplicate]
+        }, "two attachments with one key are refused")
+        check(refused { body in
+            let file = (body["attachments"] as! [[String: Any]])[0]
+            var duplicate = file
+            duplicate["key"] = "another-file"
+            body["attachments"] = [file, duplicate]
+        }, "two files cannot both replace the same Markdown line")
         check(refused { body in
             var rows = body["turnList"] as! [[String: Any]]
             rows[1]["sha256"] = "not-a-hash"
@@ -298,6 +330,16 @@ import WebKit
         pump(until: { chat.prepared?.turns == 2 }, "Retry Capture recovers the stopped page in place")
         check(chat.prepared?.verification == "unverified" && retryButton() == nil,
               "the result identifies the rendered fallback and dismisses Retry Capture")
+        _ = evaluate(web, """
+            document.querySelector('#synthetic-retry-style').sheet.deleteRule(0);
+            document.querySelector('[data-message-id=a2]').append(' A visible partial reply.');
+            true
+            """)
+        let captureText = visibleViews(in: chat.bar.view).compactMap { $0 as? NSButton }.first { $0.toolTip == "Capture visible text" }
+        captureText?.performClick(nil)
+        pump(until: { chat.prepared?.manuallyCaptured == true }, "the capture control prepares visible text while the reply runs")
+        check(chat.prepared?.verification == "unverified" && chat.prepared?.markdown.contains("A visible partial reply.") == true,
+              "the frozen visible text becomes the hand-off without promoting it to verified")
         check(evaluate(web, "document.querySelector('textarea')?.value") as? String == "Unsent draft",
               "retry preserves the page and its unsent text")
 
@@ -306,13 +348,22 @@ import WebKit
         let fileURL = URL(string: "data:application/octet-stream;base64,\(fileBytes.base64EncodedString())")!
         let item = FileFetcher.Item(key: "fixture", link: FileLink(url: fileURL, name: "fixture.txt", seen: Date()))
         var downloaded: FileFetcher.Outcome?
-        fetcher.fetch([item], into: scripts.appendingPathComponent("downloads")) { downloaded = $0["fixture"] }
-        pump(until: { downloaded != nil }, "WebKit finishes the synthetic attachment download")
+        var secondDownload: FileFetcher.Outcome?
+        let folder = scripts.appendingPathComponent("downloads")
+        fetcher.fetch([item], into: folder) {
+            downloaded = $0["fixture"]
+            // A completion may enqueue the next batch before this one unwinds.
+            fetcher.fetch([item], into: folder) { secondDownload = $0["fixture"] }
+        }
+        pump(until: { downloaded != nil && secondDownload != nil }, "WebKit finishes both download batches")
         check(downloaded?.path.flatMap { try? Data(contentsOf: $0) } == fileBytes &&
               downloaded?.sha256 == SHA256.hash(data: fileBytes).map { String(format: "%02x", $0) }.joined(),
               "attachment completion reports the bytes written and their SHA-256")
+        check(secondDownload?.path == downloaded?.path && secondDownload?.sha256 == downloaded?.sha256,
+              "a batch queued from a completion downloads successfully and reuses identical bytes")
 
         testPageDownloads(chat, web: web)
+        testClipboardAndNewChat(chat, web: web)
         linkedFiles()
         fileLinkChoice()
         checkCounts()
@@ -320,6 +371,52 @@ import WebKit
         diagnostics()
         print("PASS: \(checks) WebKit checks in a real WKWebView")
         exit(0)
+    }
+
+    static func testClipboardAndNewChat(_ chat: ChatController, web: WKWebView) {
+        let board = NSPasteboard.withUniqueName()
+        let previousBoard = chat.bar.copyPasteboard, previousTrust = chat.bar.isTrusted
+        defer { chat.bar.copyPasteboard = previousBoard; chat.bar.isTrusted = previousTrust; board.releaseGlobally() }
+        chat.bar.copyPasteboard = board
+        chat.bar.isTrusted = { false }
+        func button(_ title: String) -> NSButton? {
+            visibleViews(in: chat.bar.view).compactMap { $0 as? NSButton }.first { $0.title == title }
+        }
+        _ = evaluate(web, """
+            history.pushState(null, '', '/c/copy-latest');
+            document.querySelector('main').innerHTML =
+              '<div data-message-author-role="user" data-message-id="u1">Earlier prompt</div>' +
+              '<div data-message-author-role="assistant" data-message-id="a1">Earlier reply</div>' +
+              '<div data-message-author-role="user" data-message-id="u2">Latest prompt</div>' +
+              '<div data-message-author-role="assistant" data-message-id="a2">Latest reply</div>' +
+              '<textarea>Untouched draft</textarea>';
+            true
+            """)
+        pump(until: { chat.prepared?.turns == 4 }, "the clipboard fixture has two exchanges")
+        button("Copy Latest")?.performClick(nil)
+        pump(until: { board.string(forType: .string)?.contains("Latest reply") == true }, "Copy Latest succeeds without Accessibility")
+        let copied = board.string(forType: .string) ?? ""
+        check(copied.contains("Turns 3–4 of 4 · latest exchange") && copied.contains("Latest prompt") && !copied.contains("Earlier"),
+              "the clipboard holds just the latest exchange and its scope line")
+        _ = evaluate(web, """
+            history.pushState(null, '', '/g/g-synthetic/');
+            document.querySelector('main').innerHTML =
+              '<div data-message-author-role="user" data-message-id="new-prompt">First prompt</div>' +
+              '<div data-message-author-role="assistant" data-message-id="new-reply">First partial reply</div>' +
+              '<button data-testid="stop-button">Stop</button><textarea>Untouched draft</textarea>';
+            true
+            """)
+        pump(until: { button("Capture Visible") != nil && chat.prepared == nil }, "the new-chat route offers a visible capture before its URL is assigned")
+        button("Capture Visible")?.performClick(nil)
+        pump(until: { chat.prepared?.provisionalToken != nil }, "a provisional snapshot reaches the native bar")
+        check(chat.prepared?.sourceId == nil && chat.prepared?.verification == "unverified" &&
+              chat.prepared?.page == "https://chatgpt.com/g/g-synthetic/", "the snapshot has an exact GPT route and no persistent source id")
+        button("Copy Latest")?.performClick(nil)
+        pump(until: { board.string(forType: .string)?.contains("First partial reply") == true }, "copy revalidates the provisional snapshot and uses it")
+        check(evaluate(web, "document.querySelector('textarea').value") as? String == "Untouched draft", "copy and capture leave the draft alone")
+        _ = evaluate(web, "document.querySelector('[data-message-id=new-prompt]').remove(); true")
+        pump(until: { chat.prepared == nil }, "replacing the first prompt on the same URL revokes the native snapshot")
+        check(button("Copy Latest") == nil, "an abandoned new-chat snapshot cannot be used by Copy Latest")
     }
 
     static func testPageDownloads(_ chat: ChatController, web: WKWebView) {
@@ -354,13 +451,13 @@ import WebKit
         let first = chat.downloadedArtifacts[0]
         check(first.source == chatPage && chat.selectedDownloads(for: chatPage).isEmpty,
               "the candidate records its chat source and starts unselected")
-        let before = chat.bar.withFiles(chat.prepared!, nil).0
+        let before = chat.bar.withFiles(chat.prepared!, nil).0.markdown
         check(before.contains("report.md — download-needed") && !before.contains(first.sha256),
               "a same-name page download does not mark the conversation attachment as downloaded")
 
         _ = evaluate(web, "void fetch('/backend-api/me', { headers: { authorization: 'Bearer synthetic' } }); true")
         var resolutionFinished = false
-        chat.bar.downloadFiles([chat.prepared!.attachments[0].key]) { resolutionFinished = true }
+        chat.bar.downloadFiles([chat.prepared!.attachments[0].key]) { _ in resolutionFinished = true }
         pump(until: { evaluate(web, "window.syntheticLinkPending === true") as? Bool == true },
              "the requested file link is waiting for a response")
         _ = evaluate(web, "history.pushState(null, '', '/space/synthetic-item?disposable=redacted#preview'); true")
@@ -380,7 +477,7 @@ import WebKit
         check(chat.includeDownload(second.id, on: chatPage, include: true),
               "the exact Space file can be selected for this chat")
         let selected = chat.bar.selectedDownloads(chat.prepared!)
-        let text = includingArtifacts(selected, in: chat.bar.withFiles(chat.prepared!, nil).0)
+        let text = includingArtifacts(selected, in: chat.bar.withFiles(chat.prepared!, nil).0.markdown)
         check(selected.map(\.id) == [second.id] && text.contains("## Selected files") &&
               text.contains(second.sha256) && text.contains(spacePage) && !text.contains(first.sha256) &&
               text.contains("report.md — download-needed"),

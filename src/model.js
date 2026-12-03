@@ -75,6 +75,22 @@ function optionalUrl(value, label) {
   return result;
 }
 
+/** Verification limits that apply even if the caller selects fewer turns or saves every file. */
+export function verificationStatus(source, turns, issues, attachments, status = 'verified') {
+  if (source.type === 'dom-snapshot') return 'unverified';
+  if (source.response?.webSocket) return 'partial';
+  if (status !== 'verified') return status;
+  const response = source.response;
+  return (response?.method === 'POST' &&
+    (!response.streamCompleted || response.coverage === 'partial-history')) ||
+    issues.length ||
+    !turns.length ||
+    turns.some((turn) => turn.contentFidelity !== 'original-markdown') ||
+    attachments.some((file) => file.status !== 'available')
+    ? 'partial'
+    : 'verified';
+}
+
 /** Validate and copy a schemaVersion: 1 conversation, dropping unknown properties. Throws on invalid input. */
 export function validateConversation(data) {
   record(data, 'Conversation');
@@ -523,24 +539,7 @@ export function validateConversation(data) {
       return output;
     },
   );
-  let status = verificationInput.status;
-  if (
-    status === 'verified' &&
-    source.response?.method === 'POST' &&
-    (!source.response.streamCompleted || source.response.coverage === 'partial-history')
-  )
-    status = 'partial';
-  if (
-    status === 'verified' &&
-    (issues.length ||
-      !turns.length ||
-      turns.some((turn) => turn.contentFidelity !== 'original-markdown') ||
-      attachments.some((attachment) => attachment.status !== 'available'))
-  )
-    status = 'partial';
-  if (source.response?.webSocket) status = 'partial';
-  // A snapshot cannot prove that ChatGPT has rendered every turn, regardless of a supplied claim.
-  if (source.type === 'dom-snapshot') status = 'unverified';
+  const status = verificationStatus(source, turns, issues, attachments, verificationInput.status);
   return {
     schemaVersion: 1,
     source,

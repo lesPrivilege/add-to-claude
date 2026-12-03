@@ -73,6 +73,8 @@ import AppKit
         let app = NSRunningApplication.current
         let element = AXUIElementCreateApplication(app.processIdentifier)
         let choice = WindowChoice(app: app, launchDate: Date(), window: element, title: "Synthetic composer")
+        bar.apply(Discovery(targets: [Target(id: "composer", app: "Composer", window: "Synthetic chat", icon: nil)],
+                            choices: ["composer": choice]))
         bar.select(choice, identity: identity)
         return bar
     }
@@ -96,17 +98,29 @@ import AppKit
         let partial = Prepared(revision: UUID(), page: "https://chatgpt.com/c/y", markdown: "# Synthetic",
                                title: "Research notes with a very long conversation title that truncates", turns: 14, files: 1,
                                verification: "partial", issues: ["report.pdf is a reference only."], attachments: [], verifiedWithFiles: false)
+        let visible = Prepared(revision: UUID(), page: ready.page, markdown: "# Visible", title: "Agent harness handoff design",
+                               turns: 13, files: 0, verification: "unverified", issues: ["The reply was still running."],
+                               attachments: [], verifiedWithFiles: false, manuallyCaptured: true)
         let states: [(String, SourceState)] = [("waiting", .waiting), ("ready", .ready(ready)), ("partial", .ready(partial)),
                                                ("replying", .replying(page: "https://chatgpt.com/")),
                                                ("replying-kept", .ready(ready, replying: true)),
+                                               ("visible-capture", .ready(visible)),
                                                ("unavailable", .unavailable("No readable content yet. Try again shortly.", retryPage: ready.page))]
         for (name, state) in states {
             let bar = HandoffBar()
             bar.isTrusted = { false }
             _ = bar.view
-            bar.show(state)
+            bar.show(state, capturePage: ready.page)
             render(bar.view, width: 480, to: output.appendingPathComponent("bar-\(name).png"))
         }
+        let provisional = Prepared(revision: UUID(), page: "https://chatgpt.com/", markdown: "# First reply", title: "ChatGPT",
+                                   turns: 2, files: 0, verification: "unverified", issues: ["This reply is still running."],
+                                   attachments: [], verifiedWithFiles: false, turnList: turns(2), manuallyCaptured: true, provisionalToken: UUID())
+        let newChat = HandoffBar()
+        newChat.isTrusted = { false }
+        _ = newChat.view
+        newChat.show(.ready(provisional), capturePage: provisional.page)
+        render(newChat.view, width: 380, to: output.appendingPathComponent("bar-new-chat-copy-latest.png"))
 
         // The scope control. A verified Claude conversation that already has turns 1–36: New · 6.
         let verified = TargetIdentity(app: "com.anthropic.claudefordesktop", conversation: "claude.ai/chat/0f8fad5b-d9cb-469f-a165-70867728950e",
@@ -118,11 +132,18 @@ import AppKit
 
         // A reply streaming over the kept result: the bar stays as it was, with a note, and Add stays enabled.
         let kept = trustedBar(newLog, prepared(42), identity: verified)
-        kept.show(.ready(prepared(42), replying: true))
+        kept.show(.ready(prepared(42), replying: true), capturePage: prepared(42).page)
         render(kept.view, width: 480, to: output.appendingPathComponent("bar-scope-replying.png"))
+        render(kept.view, width: 380, to: output.appendingPathComponent("bar-capture-compact.png"))
 
         // A new target: All · 42, automatic, so no detail line.
         render(trustedBar(memory(), prepared(42), identity: verified).view, width: 480, to: output.appendingPathComponent("bar-scope-all.png"))
+
+        let fileCapture = prepared(42)
+        let waiting = trustedBar(memory(), fileCapture, identity: verified)
+        waiting.downloadFiles = { _, _ in }
+        waiting.waitForFiles(fileCapture.attachments.map(\.key), revision: fileCapture.revision) { _ in }
+        render(waiting.view, width: 380, to: output.appendingPathComponent("bar-waiting-for-files.png"))
 
         // A window that does not say which conversation it shows, after one Add: All, with the binding offer.
         let session = TargetIdentity(app: "com.example.composer", conversation: "window:snapshot", confidence: .unconfirmed)
@@ -147,6 +168,8 @@ import AppKit
         let again = trustedBar(againLog, prepared(12), identity: verified)
         findButton(in: again.view) { $0.title.hasPrefix("Add") }?.performClick(nil)
         render(again.view, width: 480, to: output.appendingPathComponent("bar-add-again.png"))
+        again.show(.ready(prepared(13)))
+        render(again.view, width: 380, to: output.appendingPathComponent("bar-after-new-capture.png"))
 
         // The header's update button, in each state, beside the pin and Settings as in the panel.
         for (name, offer) in [("available", UpdateOffer.available("0.8.1")), ("downloading", .downloading("0.8.1")), ("ready", .ready("0.8.1"))] {

@@ -36,6 +36,7 @@ const markerPattern = /([ \t]*)\ue200([a-z_]+)((?:\ue202[^\ue200-\ue202]*)*)\ue2
 const refIdPattern = /^turn\d+[a-z_]+\d+$/u;
 const inlineCode = /(`+).*?(?<!`)\1(?!`)/gu;
 const fenceOpen = /^[ \t]*(`{3,}|~{3,})/u;
+const fenceClose = (marks) => new RegExp(`^[ \\t]*${marks}${marks[0]}*[ \\t]*$`, 'u');
 
 function attributes(text) {
   const values = {};
@@ -53,11 +54,11 @@ function link(title, url) {
 
 /** Strip the common indentation of lines[start…], keeping relative indentation. */
 function dedent(lines, start) {
-  const indents = lines
-    .slice(start)
-    .filter((line) => line.trim())
-    .map((line) => /^[ \t]*/u.exec(line)[0].length);
-  const common = indents.length ? Math.min(...indents) : 0;
+  let common = Infinity;
+  for (let index = start; index < lines.length && common > 0; index++) {
+    const line = lines[index];
+    if (line.trim()) common = Math.min(common, /^[ \t]*/u.exec(line)[0].length);
+  }
   for (let index = start; index < lines.length; index += 1)
     lines[index] = lines[index].trim() ? lines[index].slice(common) : '';
 }
@@ -74,12 +75,12 @@ function flatten(lines, start) {
     const lead = /^[ \t]*/u.exec(line)[0].length;
     if (fence) {
       lines[index] = line.slice(Math.min(lead, indent));
-      if (new RegExp(`^[ \\t]*${fence}${fence[0]}*[ \\t]*$`, 'u').test(line)) fence = null;
+      if (fence.test(line)) fence = null;
       continue;
     }
     const opening = fenceOpen.exec(line);
     if (opening) {
-      fence = opening[1];
+      fence = fenceClose(opening[1]);
       indent = lead;
     }
     lines[index] = line.slice(lead);
@@ -89,21 +90,24 @@ function flatten(lines, start) {
 // Marker characters left in prose: each opening one, or one for stray closing and field marks.
 // Code is kept as written on purpose, so what it shows is not counted.
 function unreadableMarkers(text) {
+  if (!/[\ue200-\ue202]/u.test(text)) return 0;
   let fence = null;
-  const prose = text
-    .split('\n')
-    .filter((line) => {
-      if (fence) {
-        if (new RegExp(`^[ \\t]*${fence}${fence[0]}*[ \\t]*$`, 'u').test(line)) fence = null;
-        return false;
-      }
-      fence = fenceOpen.exec(line)?.[1] ?? null;
-      return !fence;
-    })
-    .map((line) => line.replace(inlineCode, ''))
-    .join('\n');
-  const opened = prose.match(/\ue200/gu)?.length ?? 0;
-  return opened || Number(/[\ue201\ue202]/u.test(prose));
+  let opened = 0;
+  let stray = false;
+  for (const line of text.split('\n')) {
+    if (fence) {
+      if (fence.test(line)) fence = null;
+      continue;
+    }
+    const opening = fenceOpen.exec(line);
+    if (opening) fence = fenceClose(opening[1]);
+    else if (/[\ue200-\ue202]/u.test(line)) {
+      const prose = line.replace(inlineCode, '');
+      opened += prose.match(/\ue200/gu)?.length ?? 0;
+      stray ||= /[\ue201\ue202]/u.test(prose);
+    }
+  }
+  return opened || Number(stray);
 }
 
 /**
@@ -198,6 +202,7 @@ export function readableMarkdown(text, mark = () => '') {
   const lines = text.split('\n');
   const output = [];
   let fence = null;
+  let svgEnd = -1;
   let depth = 0;
   let region = -1;
   let writing = false;
@@ -206,32 +211,38 @@ export function readableMarkdown(text, mark = () => '') {
     const line = lines[index];
     if (fence) {
       output.push(line);
-      if (new RegExp(`^[ \\t]*${fence}${fence[0]}*[ \\t]*$`, 'u').test(line)) fence = null;
+      if (fence.test(line)) fence = null;
       continue;
     }
     const opening = fenceOpen.exec(line);
     if (opening) {
-      fence = opening[1];
+      fence = fenceClose(opening[1]);
       output.push(line);
       continue;
     }
     // Inline SVG keeps its geometry: the whole element goes into a fenced block as written.
     const svgStart = /<svg[\s>]/u.exec(line.replace(inlineCode, (code) => ' '.repeat(code.length)));
-    const svgEnd =
-      svgStart && lines.findIndex((item, at) => at >= index && item.includes('</svg>'));
-    if (svgStart && svgEnd >= 0) {
+    if (svgStart && svgEnd < index) {
+      svgEnd = index;
+      while (svgEnd < lines.length && !lines[svgEnd].includes('</svg>')) svgEnd++;
+    }
+    if (svgStart && svgEnd < lines.length) {
       const after = lines[svgEnd].slice(lines[svgEnd].indexOf('</svg>') + 6);
       const svg = lines.slice(index, svgEnd + 1);
       svg[svg.length - 1] = svg.at(-1).slice(0, svg.at(-1).indexOf('</svg>') + 6);
       svg[0] = /^[ \t]*/u.exec(line)[0] + svg[0].slice(svgStart.index);
       dedent(svg, 0);
-      const runs = svg.flatMap((item) => (item.match(/`+/gu) ?? []).map((run) => run.length));
-      const marks = '`'.repeat(Math.max(2, ...runs) + 1);
+      let longestRun = 2;
+      for (const item of svg)
+        for (const run of item.matchAll(/`+/gu)) longestRun = Math.max(longestRun, run[0].length);
+      const marks = '`'.repeat(longestRun + 1);
       const before = prose(line.slice(0, svgStart.index));
       if (before.trim()) output.push(before.trimEnd());
       // Inside a container, keep its indentation: the container flattens it with its fence.
       const indent = region >= 0 ? /^[ \t]*/u.exec(line)[0] : '';
-      output.push(...[`${marks}svg`, ...svg, marks].map((item) => (item ? indent + item : item)));
+      output.push(indent + `${marks}svg`);
+      for (const item of svg) output.push(item ? indent + item : item);
+      output.push(indent + marks);
       if (after.trim()) output.push(indent + prose(after).trim());
       index = svgEnd;
       changed = true;

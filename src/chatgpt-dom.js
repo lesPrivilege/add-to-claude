@@ -1,4 +1,4 @@
-import { originalSource } from './chatgpt-response.js';
+import { originalSource, unassignedSource } from './chatgpt-response.js';
 import { LIMITS, safeUrl } from './model.js';
 
 const roleSelector = '[data-message-author-role="user"], [data-message-author-role="assistant"]';
@@ -207,7 +207,11 @@ function serialize(element, page, budget) {
 
 // Captures only the currently mounted chat. Cache per message node and schedule a quiet read,
 // so tokens and page chrome do not repeatedly serialize the whole reply or its history.
-export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => location.href) {
+export function watchChatGPTDom(
+  onSnapshot,
+  networkReplying,
+  { onDomChanged = () => {}, currentURL = () => location.href } = {},
+) {
   if (
     typeof document === 'undefined' ||
     typeof MutationObserver === 'undefined' ||
@@ -255,12 +259,21 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
     const seen = owner.get(row);
     return seen?.id === id ? seen.page : undefined;
   };
-  const capture = ({ requested = false, probeOnly = false, retry = false } = {}) => {
+  const capture = ({
+    requested = false,
+    allowUnassigned = false,
+    probeOnly = false,
+    retry = false,
+  } = {}) => {
     let source;
+    let unassigned = false;
     try {
       source = originalSource(currentURL());
     } catch {
-      return;
+      if (!allowUnassigned) return;
+      source = unassignedSource(currentURL());
+      if (!source) return;
+      unassigned = true;
     }
     if (source.pageUrl !== selected) {
       selected = source.pageUrl;
@@ -332,6 +345,37 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
     previousRows = rows;
     const title = clean(document.title).trim().slice(0, 500) || 'ChatGPT conversation';
     const next = { source, title, turns, streaming, networkPending, truncated };
+    if (unassigned) {
+      const first = turns[0];
+      if (first?.role !== 'user' || !first.sourceMessageId) return;
+      const prompt = rows[first.renderedIndex];
+      // The URL can outlive several first prompts. Keep the capture tied to this prompt and main view.
+      next.anchorIsCurrent = (confirmOnlyPrompt = false) => {
+        if (
+          pageKey() !== source.pageUrl ||
+          !prompt.isConnected ||
+          main() !== chat ||
+          !chat.contains(prompt) ||
+          !prompt.matches('[data-message-author-role="user"]') ||
+          prompt.getAttribute('data-message-id') !== first.sourceMessageId
+        )
+          return false;
+        if (!confirmOnlyPrompt) return true;
+        const visible = new WeakMap();
+        const prompts = chat.querySelectorAll('[data-message-author-role="user"]');
+        if (prompts.length > LIMITS.maxTurns || hiddenInTree(prompt, visible)) return false;
+        for (const other of prompts) {
+          if (
+            other !== prompt &&
+            !other.parentElement?.closest(roleSelector) &&
+            !hiddenInTree(other, visible)
+          )
+            return false;
+        }
+        return true;
+      };
+      if (!next.anchorIsCurrent(true)) return;
+    }
     if (requested) return next;
     if (retry && !turns.length) return;
     const sameTurns =
@@ -428,7 +472,10 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
         }
       }
     }
-    if (relevant) schedule();
+    if (relevant) {
+      onDomChanged();
+      schedule();
+    }
   });
   observer.observe(document, {
     childList: true,
@@ -543,7 +590,7 @@ export function watchChatGPTDom(onSnapshot, networkReplying, currentURL = () => 
       cache = new WeakMap();
       return capture({ retry: true });
     },
-    read: () => capture({ requested: true }),
+    read: (allowUnassigned = false) => capture({ requested: true, allowUnassigned }),
     media,
   };
 }

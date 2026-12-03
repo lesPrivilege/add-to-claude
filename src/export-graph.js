@@ -52,8 +52,8 @@ export function readExport(raw) {
   return conversations;
 }
 
-export function locator(index, nodeId) {
-  return `conversations[${index}].mapping[${JSON.stringify(nodeId)}]`;
+export function locator(source, nodeId) {
+  return `${source}.mapping[${JSON.stringify(nodeId)}]`;
 }
 export function titleOf(conversation) {
   if (typeof conversation.title !== 'string' || !conversation.title.trim())
@@ -61,7 +61,7 @@ export function titleOf(conversation) {
   return conversation.title.replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 500);
 }
 
-export function graphInfo(conversation, index) {
+export function graphInfo(conversation, source) {
   const entries = Object.entries(conversation.mapping);
   const parents = new Set();
   const declaredChildren = new Map();
@@ -74,7 +74,7 @@ export function graphInfo(conversation, index) {
     defects.set(code, {
       code,
       message,
-      sourceLocator: identity(nodeId) ? locator(index, nodeId) : `conversations[${index}].mapping`,
+      sourceLocator: identity(nodeId) ? locator(source, nodeId) : `${source}.mapping`,
       count: 1,
     });
   };
@@ -274,7 +274,7 @@ export function graphInfo(conversation, index) {
   return { leafIds, currentNode, issues, turnCounts };
 }
 
-export function walk(conversation, leafId, index) {
+export function walk(conversation, leafId, source) {
   const path = [];
   const issues = [];
   const visited = new Set();
@@ -293,7 +293,7 @@ export function walk(conversation, leafId, index) {
         code: 'cycle',
         message:
           'The selected branch contains a cycle. Re-export this conversation before transferring it.',
-        sourceLocator: locator(index, cursor),
+        sourceLocator: locator(source, cursor),
       });
       break;
     }
@@ -301,7 +301,7 @@ export function walk(conversation, leafId, index) {
       issues.push({
         code: 'missing-parent',
         message: `A referenced turn (${cursor}) is missing. Re-export this conversation to recover it.`,
-        sourceLocator: locator(index, cursor),
+        sourceLocator: locator(source, cursor),
       });
       break;
     }
@@ -314,7 +314,7 @@ export function walk(conversation, leafId, index) {
       issues.push({
         code: 'missing-parent-field',
         message: 'A turn has no parent field. Re-export this conversation to verify its order.',
-        sourceLocator: locator(index, cursor),
+        sourceLocator: locator(source, cursor),
       });
       break;
     }

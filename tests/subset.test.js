@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import vm from 'node:vm';
 import { bundle } from '../scripts/build-webkit.js';
-import { compileModel, handoff } from '../src/compile.js';
+import { compile, compileModel, handoff } from '../src/compile.js';
 import { validateConversation } from '../src/model.js';
-import { describeTurns, projectMarkdown, scopeLine } from '../src/projection.js';
+import { projectMarkdown, scopeLine } from '../src/projection.js';
 import { sha256Hex } from '../src/sha256.js';
 
 const node = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
@@ -142,6 +142,52 @@ test('a subset carries only the checks about its turns and files', () => {
   assert.doesNotMatch(six, /chart\.png/u);
 });
 
+test('checks respect locator boundaries, source order, and exact file ownership', () => {
+  const model = conversation();
+  model.turns[0].sourceLocators = ['root.parent.message'];
+  model.turns[1].sourceLocators = ['root.parent/child.message'];
+  model.attachments[0].sourceLocator = 'root.parent.file';
+  model.verification.issues = [
+    { code: 'example', message: 'First turn owns this', sourceLocator: 'root.parent/child' },
+    { code: 'example', message: 'Global check', sourceLocator: 'root.parenthetical' },
+    { code: 'example', message: 'Fourth turn file', sourceLocator: 'root.parent.file' },
+  ];
+  const first = handoff(model, { turnIds: ['t1'] });
+  assert.deepEqual(first.issues, ['First turn owns this', 'Global check']);
+  assert.deepEqual(handoff(model, { turnIds: ['t2', 't4'] }).issues, [
+    'Global check',
+    'Fourth turn file',
+  ]);
+});
+
+test('choosing original turns cannot verify a conversation with incomplete network history', () => {
+  const model = conversation();
+  model.source.type = 'chatgpt-response';
+  model.source.response = {
+    method: 'POST',
+    url: 'https://chatgpt.com/backend-api/conversation',
+    coverage: 'partial-history',
+    streamCompleted: true,
+    requestMessageIds: [],
+    observedNodes: 6,
+    capturedAt: '2026-12-03T00:00:00.000Z',
+  };
+  model.attachments = [];
+  model.verification.issues = [model.verification.issues[2]];
+  const result = handoff(model, { turnIds: ['t1'] });
+  assert.equal(result.verification, 'partial');
+  assert.match(result.markdown, /verification: partial/u);
+});
+
+test('a download cannot clear a check also raised for other content', () => {
+  const model = conversation();
+  const fileCheck = model.verification.issues[0];
+  model.verification.issues = [fileCheck, { code: 'other', message: fileCheck.message }];
+  const result = handoff(model, { turnIds: ['t4'] });
+  assert.equal(result.attachments[0].check, -1);
+  assert.equal(result.verifiedWithFiles, false);
+});
+
 test('a subset with nothing to check reads verified even when the whole is partial', () => {
   const model = conversation();
   model.attachments.pop();
@@ -200,7 +246,7 @@ test('turn metadata: role, position, short preview, files, and a hash of the bod
   model.turns[0].markdown = `Long ${'word '.repeat(40)}end`;
   model.turns[4].markdown = `\t${'文'.repeat(78)}\n\n😀\u00a0`;
   model.turns[5].markdown = `${'文'.repeat(78)} \t😀x`;
-  const turns = describeTurns(model, sha256Hex);
+  const turns = compile(null, model).turnList;
   assert.deepEqual(
     turns.map((turn) => [turn.id, turn.role, turn.position]),
     [
@@ -225,10 +271,10 @@ test('turn metadata: role, position, short preview, files, and a hash of the bod
     attachments: [],
     verification: { status: 'partial', issues: [] },
   });
-  const again = describeTurns(shifted, sha256Hex);
+  const again = compile(null, shifted).turnList;
   assert.equal(again.find((turn) => turn.id === 't3').sha256, turns[2].sha256);
   model.turns[2].markdown = 'Make two charts.';
-  assert.notEqual(describeTurns(model, sha256Hex)[2].sha256, turns[2].sha256);
+  assert.notEqual(compile(null, model).turnList[2].sha256, turns[2].sha256);
 });
 
 // The bridge, run as the app loads it, answering the app's request for some turns.

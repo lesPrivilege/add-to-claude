@@ -80,6 +80,11 @@ test("a writing block keeps its Markdown; a scripted widget's template lines go"
   );
 });
 
+test('large inline SVG stays whole below the text limit', () => {
+  const text = `<svg>\n${'<g/>\n'.repeat(150_000)}</svg>`;
+  assert.equal(readableMarkdown(text).markdown, `\x60\x60\x60svg\n${text}\n\x60\x60\x60`);
+});
+
 test('inline SVG is kept whole in a fenced svg block', () => {
   const text = [
     'Sketch:',
