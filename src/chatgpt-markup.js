@@ -149,6 +149,7 @@ export function readableMarkdown(text, mark = () => '') {
   let closed = 0;
   let first = null;
   let separated = false;
+  let renderedAttribute = false;
   const tag = (match, space, closing, name, attributeText, selfClosing) => {
     const values = attributes(attributeText);
     if (!['Entity', 'Cite', 'Link', 'MemoryCite'].includes(name)) hasUISource = true;
@@ -172,8 +173,17 @@ export function readableMarkdown(text, mark = () => '') {
       if (typeof values.ref === 'string' && refIdPattern.test(values.ref)) images.push(values.ref);
       return space;
     }
-    if (name === 'Entity') return typeof values.value === 'string' ? space + values.value : match;
-    if (name === 'Link') return space + link(values.title, values.url);
+    if (name === 'Entity') {
+      if (typeof values.value === 'string') {
+        renderedAttribute = true;
+        return space + values.value;
+      }
+      return match;
+    }
+    if (name === 'Link') {
+      renderedAttribute = true;
+      return space + link(values.title, values.url);
+    }
     // Cite
     const cite = {
       marker: match.slice(space.length),
@@ -259,10 +269,13 @@ export function readableMarkdown(text, mark = () => '') {
     closed = 0;
     first = null;
     separated = false;
+    renderedAttribute = false;
     const before = cites.length + omitted;
     let result = prose(line);
-    // A control whose only content was a bound value ({s}) leaves nothing to read.
-    if (result !== line && /^[ \t]*(?:\{[^{}]*\}[ \t]*)+$/u.test(result)) result = '';
+    // A control whose only content was a bound value ({s}) leaves nothing to read;
+    // explicit rendered attribute text (e.g. Entity/Link) is literal content, not a template binding.
+    if (!renderedAttribute && result !== line && /^[ \t]*(?:\{[^{}]*\}[ \t]*)+$/u.test(result))
+      result = '';
     const touched = result !== line || cites.length + omitted !== before;
     changed ||= touched;
     if (depth === 0 && opened > closed && region < 0) {

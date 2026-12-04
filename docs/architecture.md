@@ -60,7 +60,7 @@ Settings (SwiftUI, in the panel's place) · global shortcut (Carbon hot key) · 
 - **`Delivery.swift`**: the delivery log and the scope rule, as pure functions plus a small JSON file.
   - Receipts move `prepared` → `insertion_attempted` → `composer_inserted` | `failed` | `unknown`.
   - Finished receipts for verified targets are written to `~/Library/Application Support/add-to-claude/delivery-log.json`: ids, positions, hashes, states and times, never text.
-  - `analyzeScope` / `resolveScope` decide All versus New; see [decisions/incremental-handoff.md](decisions/incremental-handoff.md).
+  - `analyzeScope` / `resolveScope` decide All versus New (cursor = furthest inserted turn; verified targets use AX URL, unverified targets require per-session confirmation).
 - **`Composer.swift`**: finds a window's message box over AX (the bar first keeps the box the last Add into the same conversation used, while it is in the window; else `inspectComposer`: the text area the window has focus in, else the one marked focused or the window's only writable one; terminals and code editors excluded) and appends:
   1. Put the insertion point at the end and set the selected text; confirm by reading back. AX offsets are UTF-16.
   2. If the app ignores that (Claude for Mac does), set the value of an empty box, or post ⌘V to that app's process only, then restore the clipboard. ⌘V goes only when the app's keyboard is in that box as far as AX shows it (`keyboardComposer`; an app reporting no focus, as Electron apps do in the background, is taken to have it in the window's one box); a window focused on something that takes no typing has the box focused first.

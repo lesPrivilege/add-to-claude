@@ -194,6 +194,32 @@ import ApplicationServices
         store.clear()
         check((try? FileManager.default.destinationOfSymbolicLink(atPath: replaced.path)) == originalBytes.path,
               "retention cleanup leaves the replacement symlink intact")
+        check((try? String(contentsOf: originalBytes)) == "# Same\n",
+              "retention cleanup leaves symlink target contents intact")
+
+        // Malformed tracking records are forgotten without touching the file on disk.
+        let malformed = root.appendingPathComponent("malformed.add-to-claude.md")
+        try Data("# Keep\n".utf8).write(to: malformed)
+        defaults.set([malformed.path: "1000 bad extra"], forKey: "HandoffFiles")
+        store.clear()
+        check(FileManager.default.fileExists(atPath: malformed.path), "malformed record never deletes file")
+        check(defaults.dictionary(forKey: "HandoffFiles")?.isEmpty ?? true, "malformed record is forgotten")
+
+        // Concurrent replacement during hashing (TOCTOU) must not delete the replaced file.
+        var armSwap = false
+        let racing = HandoffFiles(defaults: defaults, folder: { root.appendingPathComponent($0) }, now: { clock.now }) { url in
+            let digest = sha256(of: url)
+            if armSwap {
+                armSwap = false
+                try? Data("# Edited mid-hash\n".utf8).write(to: url, options: .atomic)
+            }
+            return digest
+        }
+        guard case .success(let raced) = racing.write("# Race\n", title: "Race", name: name(a, w2)) else { return check(false, "race write") }
+        armSwap = true
+        racing.clear()
+        check(FileManager.default.fileExists(atPath: raced.path) && (try? String(contentsOf: raced)) == "# Edited mid-hash\n",
+              "concurrently replaced file during hash check is never deleted")
     }
 
     static func terminals() {

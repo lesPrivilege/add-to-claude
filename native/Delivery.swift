@@ -223,6 +223,26 @@ final class DeliveryLog {
     }
 }
 
+/// Regular-file identity snapshot from `lstat`, shared by SavedFiles and HandoffFiles to reject
+/// symlinks, directories, and concurrent swaps across a SHA-256 read.
+struct RegularFileVersion: Equatable {
+    private let device: dev_t
+    private let inode: ino_t
+    private let size: off_t
+    private let changedSeconds: Int
+    private let changedNanoseconds: Int
+
+    init?(_ path: String) {
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        changedSeconds = info.st_ctimespec.tv_sec
+        changedNanoseconds = info.st_ctimespec.tv_nsec
+    }
+}
+
 /// The copies Add saved, by conversation page and file (its id and message). With "Remember what was
 /// added" on they are kept for the history period in a small JSON file, so a later Add, after a relaunch
 /// too, reuses a copy instead of downloading it again, but only while the file at that path still has
@@ -244,24 +264,7 @@ final class SavedFiles {
     private let now: () -> Date
     private let hash: (URL) -> String?
     private var copies: [String: Copy] = [:]
-    private struct FileVersion: Equatable {
-        let device: dev_t
-        let inode: ino_t
-        let size: off_t
-        let changedSeconds: Int
-        let changedNanoseconds: Int
-
-        init?(_ path: String) {
-            var info = stat()
-            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
-            device = info.st_dev
-            inode = info.st_ino
-            size = info.st_size
-            changedSeconds = info.st_ctimespec.tv_sec
-            changedNanoseconds = info.st_ctimespec.tv_nsec
-        }
-    }
-    private var checked: [String: FileVersion] = [:]
+    private var checked: [String: RegularFileVersion] = [:]
 
     init(file: URL?, remember: @escaping () -> Bool, retentionDays: @escaping () -> Int,
          now: @escaping () -> Date = Date.init, hash: @escaping (URL) -> String?) {
@@ -287,9 +290,9 @@ final class SavedFiles {
         let key = Self.key(page, file)
         guard let copy = copies[key] else { return nil }
         let path = URL(fileURLWithPath: copy.path)
-        let version = FileVersion(copy.path)
+        let version = RegularFileVersion(copy.path)
         if version == nil || checked[key] != version {
-            guard let version, hash(path) == copy.sha256, FileVersion(copy.path) == version else {
+            guard let version, hash(path) == copy.sha256, RegularFileVersion(copy.path) == version else {
                 copies[key] = nil
                 checked[key] = nil
                 save()

@@ -1,11 +1,9 @@
 # add-to-claude
 
-This is an independent project. Never modify or push `/workspace/Praxis`.
+Independent project. Never modify or push `/workspace/Praxis`.
 
-Build a small local conversation-to-composer utility. Never send, execute, or press Enter for the user. No transcript service, telemetry, credential collection, background history scraping, or persistent conversation archive. Tests use synthetic fixtures only.
+Mechanical security, dependency, metadata, icon, and doc-link invariants are checked by `npm run lint` and `npm test`. Keep these irreducible boundaries:
 
-Use plain ES modules for the scripts injected into the app's WKWebView and Swift/AppKit for the menu-bar app. Node.js is for build and tests only. Keep dependencies small and locked. Isolate adapters. Text is data, never shell commands or executable HTML. Validate callers, origins, payload sizes, filenames, and target identity at boundaries.
-
-Preserve source order, locators, original Markdown where available, and explicit verification state. A DOM snapshot is partial/unverified. File contents selected by the user stay in memory until discarded or explicitly exported. Clipboard copied does not mean pasted.
-
-Run `npm test`, `npm run test:browser` and `npm run test:native` before a release. Record checks that ran, checks that were not run, and real-machine evidence separately. Never change managed browser policy to make a test pass. An independent reviewer must inspect security, functionality, and rendered UX. Update docs/support-matrix.md and docs/release-checklist.md for actual evidence.
+- Keep the app small, passive, and local. Never send, execute, press Return, scrape history, add telemetry, or keep a persistent conversation archive. No compatibility layers when shapes change.
+- Preserve source order, locators, original Markdown where available, and explicit verification state. Clipboard copied does not mean pasted.
+- Never alter managed browser policy to pass a test. Before a release, run `npm run check`, require independent review of security, functionality, and rendered UX, and record checks run, checks not run, and real-machine evidence separately in `docs/support-matrix.md` and `docs/release-checklist.md`.

@@ -266,3 +266,8 @@ test('markers it cannot read stay as written and are counted', () => {
   assert.equal(readableMarkdown(`Use \`${code}\` here.`).unreadable, 0);
   assert.equal(readableMarkdown(`~~~\n${code}\n~~~\nThen \ue201.`).unreadable, 1);
 });
+
+test('rendered attribute text preserves braced literals and unescaped special characters', () => {
+  assert.equal(readableMarkdown('<Entity value="{literal}"/>').markdown, '{literal}');
+  assert.equal(readableMarkdown('<Entity value="A & B < C > D"/>').markdown, 'A & B < C > D');
+});

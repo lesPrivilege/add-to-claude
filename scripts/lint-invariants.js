@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -282,6 +283,26 @@ export async function checkInvariants(root = defaultRoot) {
     const raw = await readFile(file, 'utf8');
     for (const pat of secretPatterns) {
       if (pat.re.test(raw)) fail('tests.synthetic-only', `${rel(file)} appears to contain a ${pat.msg}.`);
+    }
+  }
+
+  // 7. No dangling local doc references in active rules, code, scripts, or tests.
+  const docRefTargets = [
+    path.join(root, 'AGENTS.md'),
+    path.join(root, 'CONTRIBUTING.md'),
+    path.join(root, 'THIRD_PARTY_NOTICES.md'),
+    ...srcFiles,
+    ...swiftFiles,
+    ...testFiles,
+    ...(await listFiles(path.join(root, 'scripts'))),
+  ];
+  for (const file of docRefTargets) {
+    if (!existsSync(file)) continue;
+    const raw = await readFile(file, 'utf8');
+    for (const match of raw.matchAll(/\bdocs\/[A-Za-z0-9._/-]+\.md\b/gu)) {
+      const target = path.join(root, match[0]);
+      if (!existsSync(target))
+        fail('docs.no-dangling-links', `${rel(file)} references missing doc "${match[0]}".`);
     }
   }
 

@@ -106,11 +106,12 @@ final class HandoffFiles {
         set { defaults.set(newValue, forKey: key) }
     }
 
-    /// Whether the file at `path` is still the one Add wrote there.
-    private func isOurs(_ path: String) -> Bool {
-        guard entryMode(at: path) == S_IFREG, let record = written[path],
-              let recorded = record.split(separator: " ").last else { return false }
-        return hash(URL(fileURLWithPath: path)) == String(recorded)
+    /// Whether the file at `path` is still the exact regular file Add wrote there.
+    private func isOurs(_ path: String, record: String) -> Bool {
+        let fields = record.split(separator: " ")
+        guard fields.count == 2, let version = RegularFileVersion(path) else { return false }
+        let digest = String(fields[1])
+        return hash(URL(fileURLWithPath: path)) == digest && RegularFileVersion(path) == version
     }
 
     private func entryMode(at path: String) -> mode_t? {
@@ -168,8 +169,13 @@ final class HandoffFiles {
         let cutoff = now().timeIntervalSince1970 - age
         var kept = written
         for (path, record) in kept {
-            guard let time = record.split(separator: " ").first.flatMap({ Double($0) }), age == 0 || time < cutoff else { continue }
-            if isOurs(path) { try? FileManager.default.removeItem(atPath: path) }
+            let fields = record.split(separator: " ")
+            guard fields.count == 2, let time = Double(fields[0]) else {
+                kept[path] = nil
+                continue
+            }
+            guard age == 0 || time < cutoff else { continue }
+            if isOurs(path, record: record) { _ = unlink(path) }
             kept[path] = nil
         }
         written = kept
