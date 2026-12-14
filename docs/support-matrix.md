@@ -25,16 +25,20 @@ The arm64 application was built and signed locally with `add-to-claude Local`. D
 - Archive SHA-256 `a56ae2372c05c670d6c2b257ab0b301e822ceb024d96490070795f500aeea689`
 - Code directory hash `dff1d2ba0ea17cb86d819fc1fa65941a3e476dd3`
 
+### Published update
+
+The [0.9.1 technical prerelease](https://github.com/lesPrivilege/add-to-claude/releases/tag/v0.9.1) carries build 19. The archive matched the file served by GitHub before the signed Sparkle feed was published. The installed 0.9.0 build 18 on this Mac showed **Downloading…**, then **Relaunch to Update**. It relaunched from `/Applications` as 0.9.1 build 19. The installed bundle passed deep, strict signature verification and its code directory hash matched the published build. The release ZIP SHA-256 is `46d578f04df62870a6a1172d28eaf0daebded987f1e732344b1e1383aa7894bd`.
+
 ### Checks awaiting a result
 
 - Native Accessibility checks reported NOT RUN because the runner lacked permission. No managed browser policy was changed.
 - Signed-in ChatGPT acceptance, real external composers, system sleep and wake, VoiceOver and authenticated WebKit memory and response-end latency await the owner's run.
-- Installed Sparkle upgrade and Accessibility grant retention across the upgrade remain unverified.
+- Accessibility grant retention and real composer delivery after the upgrade were not separately tested.
 - Public distribution requires Developer ID signing, hardened runtime, notarization and a passing Gatekeeper launch.
 
 ## 0.9.0 prerelease
 
-The owner approved a locally signed technical prerelease for manual installation. Signed-in ChatGPT acceptance and upgrading the installed previous version through Sparkle were not run. The production update feed continues to offer 0.8.1.
+The owner approved a locally signed technical prerelease for manual installation. Signed-in ChatGPT acceptance and upgrading the installed previous version through Sparkle were not run. At the time, the production update feed still offered 0.8.1.
 
 | Area                | Evidence                                                                                                                                                                                                                                                                                                                             |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

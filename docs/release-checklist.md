@@ -26,11 +26,11 @@ In the live file-wait check, start an Add with a pending attachment and use **Ad
 
 For 0.9.0 the owner approved a manual technical prerelease with the signed-in ChatGPT and installed Sparkle upgrade gates recorded as not run. Do not advance the production update feed for this release. The [0.9.0 evidence](support-matrix.md#090-prerelease) records the completed local checks separately.
 
-## 0.9.1 RC 1 status
+## 0.9.1 technical prerelease
 
 - **Checks run.** The clean combined check, formatting, independent security, behavior and rendered UI review, and synthetic performance and idle-unload checks are recorded in the [support matrix](support-matrix.md#091-rc-1).
-- **Real-machine build evidence.** The arm64 build 19 ZIP passed deep, strict signature verification after extraction. Gatekeeper rejected the locally signed candidate.
-- **Checks awaiting a result.** The runner reported Accessibility as NOT RUN. The owner still needs to verify the signed-in workflows, prolonged WebKit use and sleep/wake, and the installed Sparkle upgrade. Public distribution also requires Developer ID and notarization. Publish only after these gates have a result or an explicit owner decision where permitted.
+- **Real-machine build evidence.** The arm64 build 19 ZIP passed deep, strict signature verification after extraction. Gatekeeper rejected the locally signed candidate. The installed build 18 retrieved build 19 from GitHub through the signed Sparkle feed and relaunched from Applications.
+- **Checks awaiting a result.** The runner reported Accessibility as NOT RUN. Signed-in acceptance, prolonged WebKit use, system sleep and wake, and Accessibility grant retention still await a result. The owner authorized publishing the technical prerelease and advancing the Sparkle feed. Public distribution outside the technical prerelease channel still requires Developer ID signing and notarization.
 
 ## On the owner's Mac
 
