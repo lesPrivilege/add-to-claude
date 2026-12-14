@@ -38,14 +38,15 @@ func downloadSourcePage(_ url: URL?) -> String? {
 
 /// ChatGPT in the app's own persistent WebKit session, with the handoff bar beneath it.
 /// The page observer runs in the page world; the compiler and bridge run in an isolated content world.
-final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, NSWindowDelegate {
+final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, NSWindowDelegate, NSPopoverDelegate {
     let bar = HandoffBar()
     let updateButton = UpdateButton()
     var openSettings: () -> Void = {}
     private let notice = Notice()
     /// Set once the user has read the sign-in note or a conversation has loaded (so they are signed in).
     private static let signInNoteKey = "SignInNoteSeen"
-    private var web: WKWebView!
+    private let webContainer = NSView()
+    private var web: WKWebView?
     private lazy var back = iconButton("back", "Back", #selector(goBack), self)
     private lazy var downloadsButton = iconButton("download", "Downloaded files…", #selector(showDownloads), self)
     private lazy var pin = iconButton("pin", "Keep open when switching apps", #selector(togglePin), self)
@@ -53,61 +54,68 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     private var backObservation: NSKeyValueObservation?
     private var popups: [NSWindow] = []
     private(set) var panelOpen = false
+    private var isPanelVisible = false
+    private var hasMountedOnce = false
+    private var lastURL = URL(string: "https://chatgpt.com/")!
+    private var hibernationWork: DispatchWorkItem?
+    private var hibernationGeneration = 0
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var sleepObserver: NSObjectProtocol?
     private var source = SourceState.waiting
-    /// Session-only in-memory LRU of the last 24 prepared conversations, so switching back to an earlier
-    /// chat or waking after WebKit suspends the page never loses capture. Never written to disk.
+    /// Session-only in-memory LRU of at most 3 prepared conversations (capped at 4 MiB total),
+    /// cleared on hibernation. Never written to disk.
     private var rememberedPrepared: [String: Prepared] = [:]
     private var rememberedOrder: [String] = []
     private var processTerminated = false
+    private var signingOut = false
     /// The preparation the bar shows, kept while a reply streams in the same conversation.
     var prepared: Prepared? { source.prepared }
+    var isHibernated: Bool { web == nil }
+    var isReplying: Bool {
+        switch source {
+        case .replying, .ready(_, replying: true): return true
+        default: return false
+        }
+    }
+    var isDownloading: Bool { !pageDownloads.isEmpty || (fetcher?.isBusy ?? false) || !waiters.isEmpty }
+    var canHibernate: Bool {
+        web != nil && !signingOut && !Preferences.pinned && !keepsPanelOpen && !bar.busy && !isReplying && !isDownloading
+    }
     private var fileLinks: [String: [String: FileLink]] = [:]
     /// Files ChatGPT answered as not found or gone: a task's sandbox files expire with it, and asking again cannot bring them back.
     private var goneFiles: [String: Set<String>] = [:]
-    private lazy var fetcher = FileFetcher(web: web) { [weak self] in self?.pageDownloadDestinations ?? [] }
+    private var fetcher: FileFetcher?
     private let scripts: URL?
+    private let eagerLoad: Bool
     private let start: (WKWebView) -> Void
     private let downloadFolder: (String) -> URL
 
     /// `scripts` holds observer.js and bridge.js; tests pass their own folder and page.
     init(scripts: URL? = Bundle.main.url(forResource: "webkit", withExtension: nil),
          downloadFolder: @escaping (String) -> URL = FilesFolder.folder(for:),
+         eagerLoad: Bool = true,
          start: @escaping (WKWebView) -> Void = { $0.load(URLRequest(url: URL(string: "https://chatgpt.com/")!)) }) {
         self.scripts = scripts
         self.downloadFolder = downloadFolder
+        self.eagerLoad = eagerLoad
         self.start = start
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    deinit {
+        hibernationWork?.cancel()
+        memoryPressureSource?.cancel()
+        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
+    }
+
     override func loadView() {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
-        let scripts = configuration.userContentController
-        if let observer = script("observer"), let bridge = script("bridge") {
-            // The bridge listens before the observer offers its private port.
-            scripts.addUserScript(WKUserScript(source: bridge, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
-            scripts.addUserScript(WKUserScript(source: observer, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
-            scripts.add(self, contentWorld: .defaultClient, name: "handoff")
-        }
-        web = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 640), configuration: configuration)
-        web.navigationDelegate = self
-        web.uiDelegate = self
-        web.allowsBackForwardNavigationGestures = true
-        // Before the page paints (a reload, a page whose tiles were dropped while hidden) the view shows
-        // this, not white, in either appearance.
-        web.underPageBackgroundColor = .textBackgroundColor
-        urlObservation = web.observe(\.url, options: [.new]) { [weak self] view, _ in
-            DispatchQueue.main.async { self?.pageMoved(to: view.url) }
-        }
-        backObservation = web.observe(\.canGoBack, options: [.initial, .new]) { [weak self] view, _ in
-            DispatchQueue.main.async { self?.back.isEnabled = view.canGoBack }
-        }
+        bar.onWorkFinished = { [weak self] in self?.scheduleHibernationIfIdle() }
         bar.retryCapture = { [weak self] page in self?.retryCapture(on: page) }
         bar.captureVisible = { [weak self] page, done in
-            guard let self, page == pageKey(self.web.url) else { return done(false) }
-            self.web.callAsyncJavaScript("return globalThis.addToClaudeCaptureVisible?.(page) === true",
-                                         arguments: ["page": page], in: nil, in: .defaultClient) { result in
+            guard let self, let web = self.web, page == pageKey(web.url) else { return done(false) }
+            web.callAsyncJavaScript("return globalThis.addToClaudeCaptureVisible?.(page) === true",
+                                    arguments: ["page": page], in: nil, in: .defaultClient) { result in
                 guard case .success(let value) = result else { return done(false) }
                 done(value as? Bool == true)
             }
@@ -122,19 +130,23 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         }
         bar.isCurrent = { [weak self] candidate in
             guard let self, let prepared = self.prepared else { return false }
-            return prepared.revision == candidate.revision && pageKey(self.web.url) == candidate.page
+            return prepared.revision == candidate.revision && pageKey(self.web?.url) == candidate.page
         }
         bar.checkProvisional = { [weak self] capture, done in
-            guard let self, let token = capture.provisionalToken, self.bar.isCurrent(capture) else { return done(false) }
-            self.web.callAsyncJavaScript("return globalThis.addToClaudeCheckProvisional?.(page, token) === true",
-                                         arguments: ["page": capture.page, "token": token.uuidString.lowercased()],
-                                         in: nil, in: .defaultClient) { [weak self] result in
+            guard let self, let web = self.web, let token = capture.provisionalToken, self.bar.isCurrent(capture) else { return done(false) }
+            web.callAsyncJavaScript("return globalThis.addToClaudeCheckProvisional?.(page, token) === true",
+                                    arguments: ["page": capture.page, "token": token.uuidString.lowercased()],
+                                    in: nil, in: .defaultClient) { [weak self] result in
                 guard let self, self.bar.isCurrent(capture), case .success(let value) = result else { return done(false) }
                 done(value as? Bool == true)
             }
         }
 
-        let column = NSStackView(views: [header(), notice, web, bar.view])
+        webContainer.wantsLayer = true
+        webContainer.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+        back.isEnabled = false
+
+        let column = NSStackView(views: [header(), notice, webContainer, bar.view])
         if !UserDefaults.standard.bool(forKey: Self.signInNoteKey) {
             notice.show("This panel is its own browser, so ChatGPT will see a new device and may ask for a code and email you about a new sign-in. That is expected. You stay signed in after that.") {
                 UserDefaults.standard.set(true, forKey: Self.signInNoteKey)
@@ -143,13 +155,170 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         column.orientation = .vertical
         column.spacing = 0
         for view in column.arrangedSubviews { view.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true }
-        web.setContentHuggingPriority(.defaultLow, for: .vertical)
+        webContainer.setContentHuggingPriority(.defaultLow, for: .vertical)
         // A web view has no natural size; without these the window shrinks to the bar's size.
-        web.widthAnchor.constraint(greaterThanOrEqualToConstant: 360).isActive = true
-        web.heightAnchor.constraint(greaterThanOrEqualToConstant: 360).isActive = true
+        webContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 360).isActive = true
+        webContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 360).isActive = true
         preferredContentSize = NSSize(width: 480, height: 760)
         view = PanelContainer(content: column)
-        start(web)
+
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.trimInactiveCaches()
+            self.attemptAutomaticHibernation()
+        }
+        pressure.resume()
+        memoryPressureSource = pressure
+
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.attemptAutomaticHibernation()
+        }
+
+        if eagerLoad { mountWebView() }
+    }
+
+    private func mountWebView() {
+        guard web == nil else { return }
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        let userScripts = configuration.userContentController
+        if let observer = script("observer"), let bridge = script("bridge") {
+            // The bridge listens before the observer offers its private port.
+            userScripts.addUserScript(WKUserScript(source: bridge, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
+            userScripts.addUserScript(WKUserScript(source: observer, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+            userScripts.add(self, contentWorld: .defaultClient, name: "handoff")
+        }
+        let nextWeb = WKWebView(frame: webContainer.bounds, configuration: configuration)
+        nextWeb.translatesAutoresizingMaskIntoConstraints = false
+        nextWeb.navigationDelegate = self
+        nextWeb.uiDelegate = self
+        nextWeb.allowsBackForwardNavigationGestures = true
+        nextWeb.underPageBackgroundColor = .textBackgroundColor
+        webContainer.addSubview(nextWeb)
+        NSLayoutConstraint.activate([
+            nextWeb.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
+            nextWeb.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
+            nextWeb.topAnchor.constraint(equalTo: webContainer.topAnchor),
+            nextWeb.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
+        ])
+        web = nextWeb
+        fetcher = FileFetcher(web: nextWeb) { [weak self] in self?.pageDownloadDestinations ?? [] }
+        urlObservation = nextWeb.observe(\.url, options: [.new]) { [weak self] view, _ in
+            DispatchQueue.main.async {
+                guard let self, self.web === view else { return }
+                self.pageMoved(to: view.url)
+            }
+        }
+        backObservation = nextWeb.observe(\.canGoBack, options: [.initial, .new]) { [weak self] view, _ in
+            DispatchQueue.main.async {
+                guard let self, self.web === view else { return }
+                self.back.isEnabled = view.canGoBack
+            }
+        }
+        if !hasMountedOnce {
+            hasMountedOnce = true
+            start(nextWeb)
+        } else {
+            nextWeb.load(URLRequest(url: lastURL))
+        }
+        HandoffTrace.event("web-woke")
+    }
+
+    /// Release the page and its capture state while keeping WebKit's persistent sign-in session.
+    private func hibernateNow() {
+        cancelHibernationTimer()
+        guard let currentWeb = web else { return }
+        if let url = currentWeb.url, pageKey(url) != nil { lastURL = url }
+        assert(!isDownloading)
+        fetcher = nil
+        urlObservation?.invalidate()
+        urlObservation = nil
+        backObservation?.invalidate()
+        backObservation = nil
+        currentWeb.stopLoading()
+        currentWeb.setAllMediaPlaybackSuspended(true)
+        let controller = currentWeb.configuration.userContentController
+        controller.removeScriptMessageHandler(forName: "handoff", contentWorld: .defaultClient)
+        controller.removeAllUserScripts()
+        currentWeb.navigationDelegate = nil
+        currentWeb.uiDelegate = nil
+        currentWeb.removeFromSuperview()
+        web = nil
+        back.isEnabled = false
+        processTerminated = false
+        fileLinks.removeAll()
+        goneFiles.removeAll()
+        rememberedPrepared.removeAll()
+        rememberedOrder.removeAll()
+        set(.waiting)
+        HandoffTrace.event("web-hibernated")
+    }
+
+    private func cancelHibernationTimer() {
+        hibernationGeneration &+= 1
+        hibernationWork?.cancel()
+        hibernationWork = nil
+    }
+
+    private func scheduleHibernationIfIdle() {
+        cancelHibernationTimer()
+        let delay = HibernateDelay.current.seconds
+        guard canHibernate, !isPanelVisible, delay > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in self?.attemptAutomaticHibernation() }
+        hibernationWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func attemptAutomaticHibernation() {
+        guard !isPanelVisible, HibernateDelay.current.seconds > 0 else { return }
+        sleepPage(retryIfReplying: true) { _ in }
+    }
+
+    func sleepPage(retryIfReplying: Bool = false, completion: @escaping (String?) -> Void) {
+        guard canHibernate, let web, !web.isLoading else {
+            return completion("The chat page is busy or pinned.")
+        }
+        cancelHibernationTimer()
+        let generation = hibernationGeneration
+        let url = web.url
+        web.callAsyncJavaScript("return globalThis.addToClaudeDraftState?.()",
+                                in: nil, in: .defaultClient) { [weak self, weak web] result in
+            guard let self, let web, self.web === web, self.hibernationGeneration == generation,
+                  self.canHibernate, !web.isLoading, web.url == url else {
+                return completion("The chat page changed before it could sleep.")
+            }
+            let state = (try? result.get()) as? String
+            if state == "busy" {
+                if retryIfReplying { self.scheduleHibernationIfIdle() }
+                return completion("The chat page is still replying.")
+            }
+            guard state == "empty" else {
+                return completion("The page is keeping your draft or its composer could not be checked.")
+            }
+            self.hibernateNow()
+            completion(nil)
+        }
+    }
+
+    private func trimInactiveCaches(now: Date = Date(), discardPrepared: Bool = true) {
+        let current = pageKey(web?.url)
+        if discardPrepared {
+            rememberedOrder.removeAll { $0 != current }
+            rememberedPrepared = rememberedPrepared.filter { $0.key == current }
+        }
+        for (page, links) in fileLinks {
+            let fresh = links.filter { now.timeIntervalSince($0.value.seen) < 240 }
+            if fresh.isEmpty { fileLinks.removeValue(forKey: page) }
+            else { fileLinks[page] = fresh }
+        }
+        if fileLinks.count > 6 {
+            for key in Array(fileLinks.keys) where key != current { fileLinks.removeValue(forKey: key) }
+        }
+        if goneFiles.count > 6 {
+            for key in Array(goneFiles.keys) where key != current { goneFiles.removeValue(forKey: key) }
+        }
     }
 
     /// The panel's own controls, in the title bar's space: page navigation on the left, the panel on the right.
@@ -171,21 +340,22 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         return SurfaceBar(role: .header, border: .bottom, content: row)
     }
 
-    @objc func goBack() { web.goBack() }
+    @objc func goBack() { web?.goBack() }
     @objc func reload() {
         HandoffTrace.event("user-reload")
-        web.reload()
+        if web == nil { mountWebView() }
+        else { web?.reload() }
     }
     @objc private func showSettings() { openSettings() }
     @objc private func togglePin() { Preferences.pinned.toggle() }
 
     @objc private func openInBrowser() {
-        openExternally(web.url ?? URL(string: "https://chatgpt.com/")!)
+        openExternally(web?.url ?? lastURL)
     }
 
     @objc private func exportVisibleChat() {
         guard !panelOpen else { return }
-        guard let page = pageKey(web.url), sourceConversationId(page) != nil else {
+        guard let page = pageKey(web?.url), sourceConversationId(page) != nil else {
             return bar.saveStatus("Waiting for readable chat content.", success: false)
         }
         panelOpen = true
@@ -228,10 +398,10 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     /// the pixels, with a second position check to detect scrolling, navigation or a layout shift.
     func captureVisibleChat(page: String, done: @escaping (VisibleCapture) -> Void) {
         let changed = "The page moved during capture. Try again with the images in view."
-        guard pageKey(web.url) == page else { return done(.failure(changed)) }
+        guard let web, pageKey(web.url) == page else { return done(.failure(changed)) }
         web.callAsyncJavaScript("return addToClaudeStartVisibleExport(page)", arguments: ["page": page],
                                 in: nil, in: .defaultClient) { [weak self] result in
-            guard let self, pageKey(self.web.url) == page else { return done(.failure(changed)) }
+            guard let self, let web = self.web, pageKey(web.url) == page else { return done(.failure(changed)) }
             guard case .success(let value) = result,
                   let body = value as? [String: Any], let frozen = parseReady(body, page: page),
                   let token = body["token"] as? Int,
@@ -241,11 +411,11 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             }
             let document = self.withFiles(frozen).0
             let finish = { [weak self] (bitmap: CGImage?) in
-                guard let self, pageKey(self.web.url) == page else { return done(.failure(changed)) }
-                self.web.callAsyncJavaScript("return addToClaudeFinishVisibleExport(page, token)",
-                                             arguments: ["page": page, "token": token], in: nil,
-                                             in: .defaultClient) { [weak self] result in
-                    guard let self, pageKey(self.web.url) == page, case .success(let value) = result,
+                guard let self, let web = self.web, pageKey(web.url) == page else { return done(.failure(changed)) }
+                web.callAsyncJavaScript("return addToClaudeFinishVisibleExport(page, token)",
+                                        arguments: ["page": page, "token": token], in: nil,
+                                        in: .defaultClient) { [weak self] result in
+                    guard let self, pageKey(self.web?.url) == page, case .success(let value) = result,
                           RenderedImageRegion.read(value, turns: frozen.turns) == regions else {
                         return done(.failure(changed))
                     }
@@ -257,10 +427,10 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             }
             guard !regions.isEmpty else { return finish(nil) }
             let config = WKSnapshotConfiguration()
-            config.rect = self.web.bounds
-            config.snapshotWidth = NSNumber(value: min(1000, self.web.bounds.width))
+            config.rect = web.bounds
+            config.snapshotWidth = NSNumber(value: min(1000, web.bounds.width))
             config.afterScreenUpdates = false
-            self.web.takeSnapshot(with: config) { image, _ in
+            web.takeSnapshot(with: config) { image, _ in
                 finish(image?.cgImage(forProposedRect: nil, context: nil, hints: nil))
             }
         }
@@ -273,26 +443,33 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
                                   WKWebsiteDataTypeOfflineWebApplicationCache]
         WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) { [weak self] in
             HandoffTrace.event("web-cache-cleared")
-            self?.web.reload()
+            self?.web?.reload()
         }
     }
 
     /// Clears the panel's own cookies and site data, then shows ChatGPT's sign-in page.
     func signOut() {
+        guard !signingOut else { return }
+        signingOut = true
+        cancelHibernationTimer()
         downloadsPopover?.close()
         downloadedArtifacts.removeAll()
         includedDownloads.removeAll()
         rememberedPrepared.removeAll()
         rememberedOrder.removeAll()
         processTerminated = false
+        lastURL = URL(string: "https://chatgpt.com/")!
         for key in Array(pageDownloads.keys) { pageDownloads[key]?.availableForSelection = false }
         let store = WKWebsiteDataStore.default()
         store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) { [weak self] in
-            self?.fileLinks.removeAll()
-            self?.goneFiles.removeAll()
-            self?.saved.clear()
-            self?.set(.waiting)
-            self?.web.load(URLRequest(url: URL(string: "https://chatgpt.com/")!))
+            guard let self else { return }
+            self.fileLinks.removeAll()
+            self.goneFiles.removeAll()
+            self.saved.clear()
+            self.lastURL = URL(string: "https://chatgpt.com/")!
+            self.signingOut = false
+            self.set(.waiting)
+            self.web?.load(URLRequest(url: self.lastURL))
         }
     }
 
@@ -302,6 +479,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         pin.contentTintColor = pinned ? .controlAccentColor : nil
         pin.toolTip = pinned ? "Pinned: stays open when you switch apps" : "Keep open when switching apps"
         pin.setAccessibilityValue(pinned ? "on" : "off")
+        scheduleHibernationIfIdle()
     }
 
     private func script(_ name: String) -> String? {
@@ -323,26 +501,32 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             HandoffTrace.event("source=\(name) after=\(Int(Date().timeIntervalSince(sourceSince)))s")
             sourceSince = Date()
         }
-        if let ready = state.prepared, !ready.manuallyCaptured {
+        if let ready = state.prepared, !ready.manuallyCaptured, ready.markdown.utf8.count <= 4 * 1024 * 1024 {
             rememberedPrepared[ready.page] = ready
             rememberedOrder.removeAll { $0 == ready.page }
             rememberedOrder.append(ready.page)
-            while rememberedOrder.count > 24 {
-                let oldest = rememberedOrder.removeFirst()
-                rememberedPrepared.removeValue(forKey: oldest)
+            var totalBytes = rememberedPrepared.values.reduce(0) { $0 + $1.markdown.utf8.count }
+            while rememberedOrder.count > 3 || totalBytes > 4 * 1024 * 1024 {
+                guard let oldest = rememberedOrder.first, oldest != ready.page else { break }
+                rememberedOrder.removeFirst()
+                if let dropped = rememberedPrepared.removeValue(forKey: oldest) {
+                    totalBytes -= dropped.markdown.utf8.count
+                }
             }
         }
+        let wasReplying = isReplying
         source = state
-        bar.show(state, capturePage: capturePageKey(web.url))
+        bar.show(state, capturePage: capturePageKey(web?.url))
+        if wasReplying && !isReplying { scheduleHibernationIfIdle() }
     }
     private var sourceSince = Date()
 
     private func retryCapture(on page: String) {
-        guard page == source.retryPage, page == pageKey(web.url) else { return }
+        guard let web, page == source.retryPage, page == pageKey(web.url) else { return }
         HandoffTrace.event("user-retry-capture")
         web.callAsyncJavaScript("return globalThis.addToClaudeRetryCapture?.(page) === true",
                                 arguments: ["page": page], in: nil, in: .defaultClient) { [weak self] outcome in
-            guard let self, page == self.source.retryPage, page == pageKey(self.web.url) else { return }
+            guard let self, page == self.source.retryPage, page == pageKey(self.web?.url) else { return }
             if case .success(let value) = outcome, value as? Bool == true { return }
             self.set(.unavailable("No readable content yet. Try again shortly.", retryPage: page))
         }
@@ -350,6 +534,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
 
     private func pageMoved(to url: URL?) {
         let page = pageKey(url)
+        if let url, page != nil, !signingOut { lastURL = url }
         if page != prepared?.page { downloadsPopover?.close() }
         var next = source.moved(to: page)
         if case .waiting = next, let page, let cached = rememberedPrepared[page] {
@@ -360,10 +545,12 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         waiters.removeAll { $0.page != page }
         for waiter in abandoned { requested.removeValue(forKey: waiter.page) }
         abandoned.forEach { $0.done() }
+        trimInactiveCaches(discardPrepared: false)
+        scheduleHibernationIfIdle()
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.webView === web, message.world == .defaultClient, message.frameInfo.isMainFrame,
+        guard let web, message.webView === web, message.world == .defaultClient, message.frameInfo.isMainFrame,
               message.frameInfo.securityOrigin.protocol == "https",
               chatHosts.contains(message.frameInfo.securityOrigin.host),
               let body = message.body as? [String: Any], let kind = body["kind"] as? String,
@@ -424,7 +611,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     /// answers only when each turn still has the hash shown, on the same page; the result is checked here.
     func project(_ prepared: Prepared, turns: [TurnInfo], note: String,
                  done: @escaping (ProjectionResult) -> Void) {
-        guard self.prepared?.revision == prepared.revision, !turns.isEmpty else { return done(.failure("The conversation changed.")) }
+        guard let web, self.prepared?.revision == prepared.revision, !turns.isEmpty else { return done(.failure("The conversation changed.")) }
         web.callAsyncJavaScript("return addToClaudeProject(page, turns, note, token)",
                                 arguments: ["page": prepared.page, "turns": turns.map { ["id": $0.id, "sha256": $0.sha256] }, "note": note,
                                             "token": prepared.provisionalToken?.uuidString.lowercased() ?? ""],
@@ -487,7 +674,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         requested[page, default: []].formUnion(keys)
         let waiter = UUID()
         waiters.append((waiter, page, keys, done))
-        if !ask.isEmpty {
+        if !ask.isEmpty, let web {
             web.callAsyncJavaScript("addToClaudeResolve(page, files)",
                                     arguments: ["page": page, "files": ask.map { ["id": $0.id, "messageId": $0.messageId] }],
                                     in: nil, in: .defaultClient) { _ in }
@@ -496,7 +683,9 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             guard let self, let index = self.waiters.firstIndex(where: { $0.id == waiter }) else { return }
             let late = self.waiters.remove(at: index)
             self.requested[page]?.subtract(late.keys)
+            if self.requested[page]?.isEmpty == true { self.requested.removeValue(forKey: page) }
             late.done()
+            if self.waiters.isEmpty { self.scheduleHibernationIfIdle() }
         }
     }
 
@@ -508,11 +697,12 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         let ready = waiters.filter(\.keys.isEmpty)
         waiters.removeAll { $0.keys.isEmpty }
         ready.forEach { $0.done() }
+        if !ready.isEmpty && waiters.isEmpty { scheduleHibernationIfIdle() }
     }
 
     /// Downloads the chosen files that are not saved yet into the conversation's folder.
     private func downloadSelected(_ keys: [String], done: @escaping (String?) -> Void) {
-        guard let prepared, pageKey(web.url) == prepared.page else { return done(nil) }
+        guard let prepared, pageKey(web?.url) == prepared.page else { return done(nil) }
         let selected = Set(keys)
         let wanted = prepared.attachments.filter { selected.contains($0.key) && savedFile($0, on: prepared.page) == nil }
         guard !wanted.isEmpty else { return done(nil) }
@@ -520,7 +710,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     }
 
     private func download(_ wanted: [Attachment], of prepared: Prepared, done: @escaping (String?) -> Void) {
-        guard pageKey(web.url) == prepared.page, self.prepared?.revision == prepared.revision else { return done(nil) }
+        guard let fetcher, pageKey(web?.url) == prepared.page, self.prepared?.revision == prepared.revision else { return done(nil) }
         let items = wanted.compactMap { file in
             link(for: file, in: prepared).map { FileFetcher.Item(key: file.key, link: FileLink(url: $0.url, name: file.name, seen: $0.seen)) }
         }
@@ -545,6 +735,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             done((failed.isEmpty ? "\(outcomes.count) file\(outcomes.count == 1 ? "" : "s") saved."
                                    : "\(outcomes.count - failed.count) saved; \(failed.count) failed: \(failed[0]).")
                                   + (unlinked > 0 ? (gone == unlinked ? " \(unlinked) no longer on ChatGPT." : " \(unlinked) had no download link.") : ""))
+            self.scheduleHibernationIfIdle()
         }
     }
 
@@ -589,8 +780,18 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         HandoffTrace.event("page-failed domain=\(error.domain) code=\(error.code)")
     }
 
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView === web { scheduleHibernationIfIdle() }
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        if webView === web { set(.waiting) }
+        if webView === web {
+            set(.waiting)
+            if !isPanelVisible {
+                webView.evaluateJavaScript("globalThis.addToClaudeSetPanelVisible?.(false)", in: nil, in: .defaultClient) { _ in }
+            }
+            scheduleHibernationIfIdle()
+        }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -600,16 +801,32 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         set(.unavailable("The page stopped. Reopen or Reload to restore it."))
     }
 
-    /// The panel is about to show.
+    /// The panel is about to show: wake WKWebView if hibernated, resume media and DOM observer.
     func willShow() {
+        isPanelVisible = true
+        cancelHibernationTimer()
         bar.willShow()
+        guard let web else {
+            mountWebView()
+            return
+        }
         if processTerminated {
             processTerminated = false
             HandoffTrace.event("auto-reload-after-terminate")
             web.reload()
             return
         }
-        web.evaluateJavaScript("addToClaudeReadVisible?.()", in: nil, in: .defaultClient) { _ in }
+        web.setAllMediaPlaybackSuspended(false)
+        web.evaluateJavaScript("globalThis.addToClaudeSetPanelVisible?.(true)",
+                               in: nil, in: .defaultClient) { _ in }
+    }
+
+    /// The panel hid: pause media and DOM observation immediately, and schedule idle hibernation.
+    func didHide() {
+        isPanelVisible = false
+        web?.setAllMediaPlaybackSuspended(true)
+        web?.evaluateJavaScript("globalThis.addToClaudeSetPanelVisible?.(false)", in: nil, in: .defaultClient) { _ in }
+        scheduleHibernationIfIdle()
     }
 
     /// Only web links leave the app, and only to the default browser. Other schemes are dropped.
@@ -642,14 +859,11 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
 
     func windowWillClose(_ notification: Notification) {
         popups.removeAll { $0 === notification.object as? NSWindow }
+        scheduleHibernationIfIdle()
     }
 
     func webViewDidClose(_ webView: WKWebView) {
-        popups.removeAll { window in
-            guard window.contentView === webView else { return false }
-            window.close()
-            return true
-        }
+        popups.first { $0.contentView === webView }?.close()
     }
 
     // MARK: files
@@ -664,6 +878,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         panel.begin { [weak self] response in
             self?.panelOpen = false
             completionHandler(response == .OK ? panel.urls : nil)
+            self?.scheduleHibernationIfIdle()
         }
     }
 
@@ -723,10 +938,11 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
         guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)) != nil else {
             pageDownloads.removeValue(forKey: key)
             bar.filesChanged("The files folder is not writable. Choose another in Settings.")
+            scheduleHibernationIfIdle()
             return completionHandler(nil)
         }
         var reserved = pageDownloadDestinations
-        if let other = fetcher.destination { reserved.insert(other) }
+        if let other = fetcher?.destination { reserved.insert(other) }
         let path = freePath(in: folder, for: safeFileName(suggestedFilename, fallback: "download"), reserved: reserved)
         item.destination = path
         pageDownloads[key] = item
@@ -734,8 +950,9 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        guard let item = pageDownloads.removeValue(forKey: ObjectIdentifier(download)),
-              let path = item.destination else { return }
+        guard let item = pageDownloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        defer { scheduleHibernationIfIdle() }
+        guard let path = item.destination else { return }
         if item.availableForSelection {
             guard let hash = artifactDigest(of: path) else {
                 return bar.filesChanged("File saved. Downloads can include local files up to 25 MiB.")
@@ -751,6 +968,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         guard pageDownloads.removeValue(forKey: ObjectIdentifier(download)) != nil else { return }
         bar.filesChanged("The download failed. Try it again in the chat.")
+        scheduleHibernationIfIdle()
     }
 
     func selectedDownloads(for page: String) -> [DownloadedArtifact] {
@@ -761,7 +979,7 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
 
     @discardableResult
     func includeDownload(_ id: UUID, on page: String, include: Bool) -> Bool {
-        guard sourceConversationId(page) != nil, prepared?.page == page, pageKey(web.url) == page,
+        guard sourceConversationId(page) != nil, prepared?.page == page, pageKey(web?.url) == page,
               let file = downloadedArtifacts.first(where: { $0.id == id }) else { return false }
         if include {
             guard file.matchesDisk else {
@@ -791,9 +1009,10 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
 
     @objc private func showDownloads() {
         downloadsPopover?.close()
-        let page = prepared.flatMap { $0.sourceId != nil && $0.page == pageKey(web.url) ? $0.page : nil }
+        let page = prepared.flatMap { $0.sourceId != nil && $0.page == pageKey(web?.url) ? $0.page : nil }
         let popover = NSPopover()
         popover.behavior = .transient
+        popover.delegate = self
         popover.contentViewController = downloadedFilesContent(Array(downloadedArtifacts.reversed()),
             included: page.flatMap { includedDownloads[$0] } ?? [], allowsInclusion: page != nil,
             onChange: { [weak self] id, included in
@@ -802,6 +1021,10 @@ final class ChatController: NSViewController, WKScriptMessageHandler, WKNavigati
             }, chooseLocalFile: { [weak self] in self?.chooseLocalDownload() })
         downloadsPopover = popover
         popover.show(relativeTo: downloadsButton.bounds, of: downloadsButton, preferredEdge: .maxY)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if notification.object as? NSPopover === downloadsPopover { downloadsPopover = nil }
     }
 
     private func chooseLocalDownload() {

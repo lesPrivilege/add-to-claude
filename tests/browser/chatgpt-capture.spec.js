@@ -260,6 +260,23 @@ test('the same automatic DOM read keeps a snapshot the user just selected', asyn
   );
 });
 
+test('a hidden panel defers DOM capture until it resumes', async ({ page }) => {
+  const { current, requests } = await open(page, `${user}${answer('Before hiding')}`);
+  await expect.poll(async () => (await current())?.markdown).toContain('Before hiding');
+  await page.evaluate(() => {
+    addToClaudeSetPanelVisible(false);
+    const answer = document.querySelector('[data-message-id="a"]');
+    for (let index = 0; index < 250; index++) answer.textContent = `Hidden change ${index}`;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(650);
+  expect((await current()).markdown).toContain('Before hiding');
+  expect(await page.evaluate(() => handoffs.filter(({ kind }) => kind === 'ready').length)).toBe(1);
+  await page.evaluate(() => addToClaudeSetPanelVisible(true));
+  await expect.poll(async () => (await current())?.markdown).toContain('Hidden change 249');
+  expect(requests).toEqual([url]);
+});
+
 test('a reopened page with no conversation response captures visible content, links and a streaming image', async ({
   page,
 }) => {

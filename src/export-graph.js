@@ -1,8 +1,8 @@
 /** The ChatGPT export's shape: reading the file, its message graph, and one branch's path. */
 import { LIMITS } from './model.js';
 import { isInternalMessage } from './message-visibility.js';
+import { utf8ByteLength } from './utf8.js';
 
-const encoder = new TextEncoder();
 export const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 export const isRecord = (value) =>
   Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -15,7 +15,7 @@ export const identity = (value) =>
 export function readExport(raw) {
   let parsed = raw;
   if (typeof raw === 'string') {
-    if (encoder.encode(raw).byteLength > LIMITS.maxImportBytes)
+    if (utf8ByteLength(raw) > LIMITS.maxImportBytes)
       throw new RangeError(
         'Export exceeds 64 MiB. Select a smaller export or an individual conversation JSON.',
       );

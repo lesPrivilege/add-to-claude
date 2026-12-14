@@ -1,5 +1,6 @@
 import { createEventStreamDecoder } from './event-stream.js';
 import { createChatGPTStream } from './chatgpt-stream.js';
+import { utf8ByteLength } from './utf8.js';
 
 /** Decode only the turn topic explicitly named by the selected POST's handoff. No socket/network access.
  * `replayFirst` is for a subscription renewed on a socket that already carried this topic: frames still
@@ -67,7 +68,7 @@ export function createChatGPTSocketTurn({
       if (
         typeof text !== 'string' ||
         text.length > Math.min(maxBytes, 8 * 1024 * 1024) ||
-        encoder.encode(text).byteLength > Math.min(maxBytes, 8 * 1024 * 1024)
+        utf8ByteLength(text) > Math.min(maxBytes, 8 * 1024 * 1024)
       )
         throw new RangeError('Unsupported or oversized socket frame.');
       const value = JSON.parse(text);
@@ -86,7 +87,7 @@ export function createChatGPTSocketTurn({
             throw new Error('The selected stream was replayed or its catchup is unsupported.');
           catchup = true;
           selected = true;
-          const bytes = encoder.encode(JSON.stringify(frame.reply.catchups)).byteLength;
+          const bytes = utf8ByteLength(JSON.stringify(frame.reply.catchups));
           total += bytes;
           if (total > maxBytes)
             throw new RangeError('The selected socket stream exceeds its byte limit.');
@@ -97,7 +98,7 @@ export function createChatGPTSocketTurn({
             throw new Error('The renewed stream sent data before its replay.');
           live = true;
           selected = true;
-          total += encoder.encode(JSON.stringify(frame.payload)).byteLength;
+          total += utf8ByteLength(JSON.stringify(frame.payload));
           if (total > maxBytes)
             throw new RangeError('The selected socket stream exceeds its byte limit.');
           acceptItem(frame);

@@ -1,5 +1,37 @@
 # Support matrix
 
+## 0.9.1 RC 1
+
+Local owner-validation build on Apple silicon, macOS 27.2.1. The candidate is build 19 with bundle ID `io.lesprivilege.add-to-claude`.
+
+### Automated and synthetic checks
+
+| Area               | Result                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Toolchain          | Clean `npm ci` on Node.js 25.9.0, Swift 6.4.2 and installed Chrome 159. Repository invariants and Prettier passed. The production npm dependency tree was empty.                                                                                                                                                                                                                                    |
+| `npm run check`    | 169 Node tests, 31 Chrome tests, 140 delivery and scope checks, 135 real WKWebView checks and 123 AppKit bar checks.                                                                                                                                                                                                                                                                                |
+| Regressions        | Synthetic paging crosses the former 8 MiB cache cutoff and retains the source URL. Returning to a streamed capture retains its history for the next reply. A hidden panel defers DOM compilation until it resumes. Explicit visible capture still reads current content and provisional captures are revoked when the first prompt changes.                                                         |
+| Idle unload        | The WKWebView fixture exercised wake on demand, text and attachment-only drafts, a reply visible only in the DOM, invalidation of an in-flight sleep check after show/hide, and successful unload with an empty composer.                                                                                                                                                                           |
+| Independent review | Security, behavior and rendered UI were reviewed separately. Addressed draft loss, stale view callbacks, dropped pagination, POST restore, hand-off cleanup races, and installer rollback. The AppKit review covered light and dark snapshots. Settings showed both Active and Sleeping states without a memory claim. Compact bar helper text can still truncate while its actions remain visible. |
+
+The synthetic Node benchmark compares the candidate with `v0.9.0`. In one warmed run, complete projection of 5,000 turns took 20.70 → 18.21 ms and preparation of the latest six turns took 1.88 → 1.33 ms. The 2,400-turn bridge case took 102.57 → 99.97 ms. All seven output digests matched. The markup-only case was essentially flat at 5.76 → 5.93 ms. These are medians of nine samples per scenario.
+
+A separate headless Chrome run cycled through 120 unique synthetic conversations of 240 turns, alternating the panel's visible and hidden state. After explicit garbage collection, the V8 heap was 5.66, 5.67 and 5.67 MiB at cycles 20, 60 and 120. From the fixture's GET initiation to bridge readiness, p50 was 13.8 ms and p95 was 16.7 ms. The run excludes authenticated site code, WKWebView process footprint, and system sleep.
+
+### Real-machine build evidence
+
+The arm64 application was built and signed locally with `add-to-claude Local`. Deep, strict signature verification passed after extracting the ZIP. Gatekeeper rejected the unnotarized local certificate. The candidate came from the working tree and has no release tag. The installed-app replacement path was syntax-checked only.
+
+- Archive SHA-256 `a56ae2372c05c670d6c2b257ab0b301e822ceb024d96490070795f500aeea689`
+- Code directory hash `dff1d2ba0ea17cb86d819fc1fa65941a3e476dd3`
+
+### Checks awaiting a result
+
+- Native Accessibility checks reported NOT RUN because the runner lacked permission. No managed browser policy was changed.
+- Signed-in ChatGPT acceptance, real external composers, system sleep and wake, VoiceOver and authenticated WebKit memory and response-end latency await the owner's run.
+- Installed Sparkle upgrade and Accessibility grant retention across the upgrade remain unverified.
+- Public distribution requires Developer ID signing, hardened runtime, notarization and a passing Gatekeeper launch.
+
 ## 0.9.0 prerelease
 
 The owner approved a locally signed technical prerelease for manual installation. Signed-in ChatGPT acceptance and upgrading the installed previous version through Sparkle were not run. The production update feed continues to offer 0.8.1.

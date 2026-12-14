@@ -85,7 +85,10 @@ test('format-1 hand-off escapes titles, HTML comments, and strips account prefix
             author: { role: 'assistant' },
             status: 'finished_successfully',
             end_turn: true,
-            content: { content_type: 'text', parts: ['Answer with [file](sandbox:/mnt/data/report.csv)'] },
+            content: {
+              content_type: 'text',
+              parts: ['Answer with [file](sandbox:/mnt/data/report.csv)'],
+            },
             metadata: {
               attachments: [
                 {

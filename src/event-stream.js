@@ -1,7 +1,8 @@
+import { utf8ByteLength } from './utf8.js';
+
 /** A bounded incremental SSE decoder. It does not fetch, reconnect, or retain a history. */
 export function createEventStreamDecoder({ onEvent, maxEventBytes = 8 * 1024 * 1024 }) {
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  const encoder = new TextEncoder();
   let buffer = '',
     scan = 0,
     data = [],
@@ -9,7 +10,7 @@ export function createEventStreamDecoder({ onEvent, maxEventBytes = 8 * 1024 * 1
     bytes = 0,
     ended = false;
   const line = (value) => {
-    bytes += encoder.encode(value).byteLength + 1;
+    bytes += utf8ByteLength(value) + 1;
     if (bytes > maxEventBytes)
       throw new RangeError('A source stream event exceeds the supported size.');
     if (value === '') {
@@ -40,7 +41,7 @@ export function createEventStreamDecoder({ onEvent, maxEventBytes = 8 * 1024 * 1
     }
     buffer = buffer.slice(start);
     scan -= start;
-    if (bytes + encoder.encode(buffer).byteLength > maxEventBytes)
+    if (bytes + utf8ByteLength(buffer) > maxEventBytes)
       throw new RangeError('A source stream event exceeds the supported size.');
   };
   return {

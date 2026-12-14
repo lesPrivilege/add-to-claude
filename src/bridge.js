@@ -1,6 +1,6 @@
 import { prepareHandoff } from './compile.js';
 import { reconcileChatGPTCapture } from './chatgpt-capture.js';
-import { watchChatGPTDom } from './chatgpt-dom.js';
+import { hasLiveReply, watchChatGPTDom } from './chatgpt-dom.js';
 import { readBrowserResponse } from './chatgpt-response.js';
 import { LIMITS } from './model.js';
 import { describeConversationShape } from './shape.js';
@@ -9,7 +9,8 @@ import { describeConversationShape } from './shape.js';
 // the native handler. The observer hands over one private port at document start, before any page
 // script runs; only packets on that port are compiled, and only the result is passed on.
 const handler = globalThis.webkit?.messageHandlers?.handoff;
-if (handler && window === top) {
+if (handler && window === top && !globalThis.__addToClaudeBridge) {
+  globalThis.__addToClaudeBridge = true;
   const currentPage = () => location.origin + location.pathname;
   let original = null;
   let snapshot = null;
@@ -32,6 +33,12 @@ if (handler && window === top) {
     addEventListener(event, discardExport);
     addEventListener(event, discardProvisional);
   }
+  addEventListener('pagehide', () => {
+    original = null;
+    snapshot = null;
+    last = null;
+    displayed = false;
+  });
   let displayed = false;
   addEventListener('pageshow', (event) => {
     if (event.persisted) displayed = false;
@@ -135,7 +142,28 @@ if (handler && window === top) {
       },
     },
   );
-  globalThis.addToClaudeReadVisible = visible.schedule;
+  globalThis.addToClaudeSetPanelVisible = (on) => {
+    if (on) visible.resume();
+    else visible.pause();
+  };
+  globalThis.addToClaudeDraftState = () => {
+    const chat = document.querySelector('main, [role="main"]');
+    if (!chat) return 'unknown';
+    if (hasLiveReply(chat)) return 'busy';
+    const editor = chat.querySelector('#prompt-textarea');
+    const form = editor?.closest('form');
+    if (!form || (editor.tagName !== 'TEXTAREA' && !editor.isContentEditable)) return 'unknown';
+    const text = editor.tagName === 'TEXTAREA' ? editor.value : editor.textContent;
+    if (text?.trim() || editor.querySelector('img, [contenteditable="false"]')) return 'draft';
+    if (
+      form.querySelector(
+        '[data-testid="send-button"]:not(:disabled), [data-testid*="attachment"], [data-testid*="upload-progress"], [role="progressbar"]',
+      ) ||
+      [...form.querySelectorAll('input[type="file"]')].some((input) => input.files?.length)
+    )
+      return 'draft';
+    return 'empty';
+  };
   globalThis.addToClaudeRetryCapture = (page) => page === currentPage() && visible.retry() === true;
   globalThis.addToClaudeCaptureVisible = (page) => {
     if (page !== currentPage()) return false;

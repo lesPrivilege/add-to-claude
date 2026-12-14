@@ -2,6 +2,7 @@ import { importBrowserResponse } from './chatgpt-response.js';
 import { validateConversation, verificationStatus } from './model.js';
 import { labelText, projectConversation } from './projection.js';
 import { sha256Hex } from './sha256.js';
+import { utf8ByteLength } from './utf8.js';
 
 export const MAX_MARKDOWN = 16 * 1024 * 1024;
 
@@ -22,7 +23,7 @@ export function prepareHandoff(model, { turnIds, note, includeTurnList = false }
     hashTurn: includeTurnList ? sha256Hex : undefined,
   });
   const { selection } = lines;
-  if (new TextEncoder().encode(markdown).byteLength > MAX_MARKDOWN)
+  if (utf8ByteLength(markdown) > MAX_MARKDOWN)
     throw new Error('This conversation exceeds the 16 MiB context limit.');
   const { turns, attachments, verification } = selection;
   const fileChecks = new Map();

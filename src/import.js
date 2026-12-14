@@ -20,8 +20,7 @@ import {
   hasImageGroup,
 } from './export-citations.js';
 import { attachmentList, sandboxLinks, settleAttachments } from './export-files.js';
-
-const encoder = new TextEncoder();
+import { utf8ByteLength } from './utf8.js';
 
 /** Return only selection metadata. No turn text, attachment data, or whole-export archive escapes this function. */
 export function listConversations(raw) {
@@ -228,7 +227,7 @@ export function importBranch(conversation, source, leafId, coverageIssues = []) 
         'This turn contains no supported text. Open the original turn to check for omitted content before transferring.',
         `${base}.message.content`,
       );
-    textBytes += encoder.encode(markdown).byteLength;
+    textBytes += utf8ByteLength(markdown);
     if (textBytes > LIMITS.maxTextBytes)
       throw new RangeError('Selected conversation exceeds the 8 MiB text limit.');
     if (typeof message.status !== 'string' || !message.status)

@@ -5,6 +5,7 @@ import { createChatGPTStream } from './chatgpt-stream.js';
 import { mergeConversationStream } from './stream-conversation.js';
 import { toMappingConversation } from './paged-conversation.js';
 import { LIMITS } from './model.js';
+import { createUtf8ByteLength } from './utf8.js';
 
 /** Observe only data the current ChatGPT page loads itself. Never refresh. The one request it makes
  * on its own is a file's short-lived download link, when the app asks while the user adds the chat.
@@ -31,19 +32,24 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
     shown = null;
   let lastLocation = location.href;
   const readers = new Set();
-  const retain = (cache, id, value) => {
+  const retain = (
+    cache,
+    id,
+    value,
+    maxCount = 4,
+    maxTotal = Math.min(2 * maxBytes, 8 * 1024 * 1024),
+  ) => {
     cache.delete(id);
     cache.set(id, value);
     let total = 0;
     for (const entry of cache.values()) total += entry.bytes;
     for (const [oldest, entry] of cache) {
-      if (cache.size <= 24 && total <= 3 * maxBytes) break;
+      if (cache.size <= maxCount && total <= maxTotal) break;
       cache.delete(oldest);
       total -= entry.bytes;
     }
   };
-  const encoder = new TextEncoder();
-  const bytesOf = (value) => encoder.encode(JSON.stringify(value)).byteLength;
+  const bytesOf = (value) => utf8ByteLength(JSON.stringify(value));
   // An earlier cursor page has no id. Its selected route supplies the id, and the tail owns the evidence URL.
   const pageStores = new Map();
   const mergePage = (value, id, url, earlierCursor) => {
@@ -112,8 +118,11 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
     };
   };
   const channel = new MessageChannel();
-  window.postMessage({ type: 'add-to-claude/port' }, location.origin, [channel.port2]);
   const port = channel.port1;
+  port.onmessage = ({ data }) => {
+    if (data?.kind === 'resolve') void resolveFiles(data.pageUrl, data.files);
+  };
+  window.postMessage({ type: 'add-to-claude/port' }, location.origin, [channel.port2]);
   const post = (value) => {
     if (value.kind === 'changed' || value.kind === 'unavailable' || value.kind === 'replying')
       shown = null;
@@ -206,9 +215,6 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
       status,
     });
   };
-  port.onmessage = ({ data }) => {
-    if (data?.kind === 'resolve') void resolveFiles(data.pageUrl, data.files);
-  };
   // Quiet leaves the app showing its result; the caller then posts a result or `changed`.
   const invalidate = (keepBase = false, quiet = false) => {
     generation++;
@@ -220,20 +226,28 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
     if (!keepBase) cached = null;
     if (!quiet) post({ kind: 'changed', pageUrl: location.href });
   };
-  // The website keeps conversations it has shown in memory and does not load them again when the
-  // user goes back to one. Keep the last few this document published, with the base a later reply
-  // merges onto, so returning to one publishes it again and its next reply keeps the history.
-  // Memory only, capped by count and size, gone with the page.
   const recent = new Map();
   const remember = (value, bytes) => {
-    const id = cached?.conversation?.conversation_id ?? cached?.conversation?.id;
-    const base = id === value.id ? cached : null;
-    retain(recent, value.id, { value, base, bytes: base ? 2 * bytes : bytes });
+    if (!value.hasBase && recent.get(value.id)?.value.hasBase) return;
+    retain(recent, value.id, { value, bytes });
+  };
+  const restoreCached = (seen) => {
+    cached = null;
+    if (!seen?.value.hasBase) return;
+    try {
+      const parsed = JSON.parse(seen.value.body);
+      cached =
+        seen.value.method === 'POST'
+          ? parsed
+          : { conversation: parsed, coverage: 'observed-response', requestMessageIds: [] };
+    } catch {
+      cached = null;
+    }
   };
   const publish = (value) => {
     const selected = surface();
     if (!selected?.id || value.id !== selected.id) return false;
-    const bytes = value.bytes ?? encoder.encode(value.body).byteLength;
+    const bytes = value.bytes ?? utf8ByteLength(value.body);
     if (bytes > maxBytes) throw new Error('size');
     snapshot = value;
     remember(value, bytes);
@@ -304,7 +318,7 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
     return () => Promise.reject(new Error('unsupported request body'));
   };
   const selectedRequest = (text, selected) => {
-    if (encoder.encode(text).byteLength > maxBytes) throw new Error('request size');
+    if (utf8ByteLength(text) > maxBytes) throw new Error('request size');
     const value = JSON.parse(text);
     if (
       !value ||
@@ -353,13 +367,14 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
         terminalObserved: reply.socketTerminalObserved,
       };
     const body = JSON.stringify(next);
-    const bytes = encoder.encode(body).byteLength;
+    const bytes = utf8ByteLength(body);
     if (bytes > maxBytes) throw new Error('size');
     const ready = {
       id: reply.conversationId,
       body,
       bytes,
       method: 'POST',
+      hasBase: true,
       responseUrl: active.responseURL,
       capturedAt: new Date().toISOString(),
     };
@@ -456,7 +471,7 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
       if (
         typeof data !== 'string' ||
         data.length > 8 * 1024 * 1024 ||
-        encoder.encode(data).byteLength > 8 * 1024 * 1024
+        utf8ByteLength(data) > 8 * 1024 * 1024
       )
         throw new Error('unsupported early frame');
       const raw = JSON.parse(data),
@@ -495,7 +510,7 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
                 !active ||
                 active.socketRetired ||
                 typeof outgoing[0] !== 'string' ||
-                encoder.encode(outgoing[0]).byteLength > 65536
+                utf8ByteLength(outgoing[0]) > 65536
               )
                 return result;
               const commands = JSON.parse(outgoing[0]);
@@ -731,9 +746,10 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
     const promise = Reflect.apply(originalFetch, this, args);
     if (fileLink)
       void promise
-        .then((response) => response.clone().json())
+        .then((response) => (response.ok ? response.clone().json() : null))
         .then((value) => {
-          const url = new URL(value?.download_url, location.origin);
+          if (!value?.download_url) return;
+          const url = new URL(value.download_url, location.origin);
           if (url.protocol === 'https:')
             post({
               kind: 'file',
@@ -844,7 +860,8 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
             /* The bridge reports invalid JSON. */
           }
           let responseUrl = response.url;
-          let bodyBytes;
+          let bodyBytes,
+            hasBase = false;
           if (value && typeof value === 'object') {
             const page =
               !value.mapping && Array.isArray(value.messages)
@@ -854,14 +871,17 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
             if (page) {
               responseUrl = page.url;
               body = JSON.stringify(conversation);
-              bodyBytes = encoder.encode(body).byteLength;
+              bodyBytes = utf8ByteLength(body);
               if (bodyBytes > maxBytes) throw new Error('paged projection limit');
-              if (page.entry) retain(pageStores, selected.id, page.entry);
+              // The newest accumulator must survive up to the existing per-conversation limit,
+              // even if that uses the entire budget for cached paging state.
+              if (page.entry) retain(pageStores, selected.id, page.entry, 3, maxBytes);
             }
             if (
               (conversation.conversation_id ?? conversation.id) === selected.id &&
               conversation.mapping
             ) {
+              hasBase = true;
               cached = { conversation, coverage: 'observed-response', requestMessageIds: [] };
               if (associatedJob && associatedJob === job) associatedJob.base = cached;
             }
@@ -872,6 +892,7 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
               body,
               bytes: bodyBytes,
               method: 'GET',
+              hasBase,
               responseUrl,
               capturedAt: new Date().toISOString(),
             });
@@ -918,7 +939,7 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
     // Back to a conversation the website shows from memory: publish what it last loaded.
     const seen = selected?.id && recent.get(selected.id);
     if (seen) {
-      cached = seen.base;
+      restoreCached(seen);
       publish(seen.value);
     }
   };
@@ -944,7 +965,7 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
     const id = surface()?.id;
     const seen = id && recent.get(id);
     if (seen) {
-      cached = seen.base;
+      restoreCached(seen);
       publish(seen.value);
     }
   });
@@ -953,5 +974,5 @@ function installPageObserver({ maxBytes = 16 * 1024 * 1024, maxFiles, maxNodes }
 /** The extension and browser tests install this same self-contained observer bundle. */
 export function createPageObserverScript(options = {}) {
   const config = { ...options, maxFiles: LIMITS.maxAttachments, maxNodes: LIMITS.maxNodes };
-  return `(() => {\nconst isInternalMessage = ${isInternalMessage.toString()};\nconst createEventStreamDecoder = ${createEventStreamDecoder.toString()};\nconst createChatGPTStream = ${createChatGPTStream.toString()};\nconst createChatGPTSocketTurn = ${createChatGPTSocketTurn.toString()};\nconst mergeConversationStream = ${mergeConversationStream.toString()};\nconst toMappingConversation = ${toMappingConversation.toString()};\n(${installPageObserver.toString()})(${JSON.stringify(config)});\n})();\n`;
+  return `(() => {\nconst utf8ByteLength = (${createUtf8ByteLength.toString()})();\nconst isInternalMessage = ${isInternalMessage.toString()};\nconst createEventStreamDecoder = ${createEventStreamDecoder.toString()};\nconst createChatGPTStream = ${createChatGPTStream.toString()};\nconst createChatGPTSocketTurn = ${createChatGPTSocketTurn.toString()};\nconst mergeConversationStream = ${mergeConversationStream.toString()};\nconst toMappingConversation = ${toMappingConversation.toString()};\n(${installPageObserver.toString()})(${JSON.stringify(config)});\n})();\n`;
 }

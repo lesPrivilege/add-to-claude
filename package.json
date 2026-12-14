@@ -1,6 +1,6 @@
 {
   "name": "add-to-claude",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "private": true,
   "type": "module",
   "description": "Menu-bar ChatGPT panel that adds the open conversation to an existing composer window, without sending.",
@@ -14,6 +14,7 @@
     "build:webkit": "node scripts/build-webkit.js",
     "test:native": "bash scripts/test-native.sh",
     "build:macos": "bash scripts/build-macos.sh",
+    "install:local": "bash scripts/install-local.sh",
     "check": "npm run lint && npm test && npm run test:browser && npm run test:native",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

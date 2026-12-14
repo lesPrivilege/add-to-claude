@@ -201,6 +201,7 @@ final class FileFetcher: NSObject, WKDownloadDelegate {
     }
 
     var destination: URL? { current }
+    var isBusy: Bool { !batches.isEmpty || active != nil }
 
     func fetch(_ items: [Item], into folder: URL, completion: @escaping ([String: Outcome]) -> Void) {
         batches.append(Batch(items: items, folder: folder, done: completion))

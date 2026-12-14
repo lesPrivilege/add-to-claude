@@ -13,8 +13,11 @@ const K = new Uint32Array([
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 
+const encoder = new TextEncoder();
+const w = new Uint32Array(64);
+
 export function sha256Hex(text) {
-  const data = new TextEncoder().encode(text);
+  const data = encoder.encode(text);
   const length = data.length;
   const padded = new Uint8Array((((length + 9 + 63) >> 6) << 6) >>> 0);
   padded.set(data);
@@ -26,7 +29,6 @@ export function sha256Hex(text) {
   const h = new Uint32Array([
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
   ]);
-  const w = new Uint32Array(64);
   const rotr = (x, n) => (x >>> n) | (x << (32 - n));
   for (let offset = 0; offset < padded.length; offset += 64) {
     for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4);

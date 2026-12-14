@@ -26,6 +26,12 @@ In the live file-wait check, start an Add with a pending attachment and use **Ad
 
 For 0.9.0 the owner approved a manual technical prerelease with the signed-in ChatGPT and installed Sparkle upgrade gates recorded as not run. Do not advance the production update feed for this release. The [0.9.0 evidence](support-matrix.md#090-prerelease) records the completed local checks separately.
 
+## 0.9.1 RC 1 status
+
+- **Checks run.** The clean combined check, formatting, independent security, behavior and rendered UI review, and synthetic performance and idle-unload checks are recorded in the [support matrix](support-matrix.md#091-rc-1).
+- **Real-machine build evidence.** The arm64 build 19 ZIP passed deep, strict signature verification after extraction. Gatekeeper rejected the locally signed candidate.
+- **Checks awaiting a result.** The runner reported Accessibility as NOT RUN. The owner still needs to verify the signed-in workflows, prolonged WebKit use and sleep/wake, and the installed Sparkle upgrade. Public distribution also requires Developer ID and notarization. Publish only after these gates have a result or an explicit owner decision where permitted.
+
 ## On the owner's Mac
 
 Use throwaway conversations. Mark each line PASS, FAIL, BLOCKED or NOT RUN. Items with no owner result for 0.6.0 are marked ◦.
@@ -46,7 +52,7 @@ Use throwaway conversations. Mark each line PASS, FAIL, BLOCKED or NOT RUN. Item
 - Appearance: dark appearance and VoiceOver over the bar, Files popover, turn picker and Settings ◦.
 - Storage: Clear and Reload keeps the sign-in ◦; Clear History ◦; the delivery log holds no message text and no account id.
 - **Endurance.** Test long sessions, repeated shows and Adds, and sleep and wake. Profile the app and its WebKit content process on a long streaming chat. Record peak memory and response-end-to-ready latency, including one chat with a late-rendering widget and one explicit image export. Keep synthetic DOM and transport timings separate from the authenticated WebKit run.
-- Afterwards: Settings → Storage & Diagnostics → Export… and keep the file with the results.
+- Afterwards: Settings → Storage & Memory → Diagnostics → Export… and keep the file with the results.
 
 ## Cut a release candidate
 

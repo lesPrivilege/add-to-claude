@@ -8,6 +8,7 @@ import { createPageObserverScript } from '../src/page-observer.js';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const out = path.resolve(process.argv[2] ?? path.join(root, 'dist/webkit'));
 const order = [
+  'utf8',
   'message-visibility',
   'model',
   'projection',

@@ -533,6 +533,33 @@ test('pages loaded while scrolling up are merged into one complete conversation'
   assert.equal(model.verification.status, 'verified');
 });
 
+test('an active paged conversation can accumulate beyond the old 8 MiB cache budget', async () => {
+  const h = harness();
+  const head = 'https://chatgpt.com/backend-api/conversations/a';
+  for (const index of [0, 1, 2]) {
+    const request = h.fetch(index ? `${head}/messages?before=cursor-${index}` : head);
+    const id = `message-${index}`;
+    h.reply(
+      index,
+      JSON.stringify({
+        ...(index === 0 && { conversation_id: 'a', current_node: id }),
+        page_info: { has_previous_page: index < 2, has_next_page: index > 0 },
+        messages: [
+          {
+            ...originalMessage(id, index % 2 === 0 ? 'assistant' : 'user', 'a'.repeat(4_300_000)),
+            create_time: 3 - index,
+          },
+        ],
+      }),
+    );
+    await request;
+    await tick();
+    const packet = h.messages.findLast(({ kind }) => kind === 'response');
+    assert.ok(JSON.parse(packet.body).mapping[id], `Page ${index + 1} was retained`);
+    assert.equal(packet.responseUrl, head);
+  }
+});
+
 test('an over-budget earlier page does not prevent a later admissible merge', async () => {
   const h = harness(page, { maxBytes: 2100 });
   const head = 'https://chatgpt.com/backend-api/conversations/a';
@@ -791,6 +818,35 @@ test('a reply sent after returning to a conversation keeps its history', async (
   assert.deepEqual(
     model.turns.map((turn) => turn.id),
     ['u0', 'a0', 'u1', 'a1'],
+  );
+  assert.equal(model.verification.status, 'verified');
+});
+
+test('returning to a streamed snapshot preserves history for the next reply', async () => {
+  const h = harness();
+  const loading = h.request('a');
+  h.reply(0, JSON.stringify(sourceRecord()));
+  await loading;
+  await tick();
+  for (const index of [1, 2]) {
+    const reply = h.post({
+      action: 'next',
+      conversation_id: 'a',
+      parent_message_id: `a${index - 1}`,
+      messages: [originalMessage(`u${index}`, 'user', `Question ${index}`)],
+    });
+    h.reply(index, streamWire('a', `a${index}`), 'text/event-stream');
+    await reply;
+    await tick();
+    h.navigate('/c/b');
+    h.navigate('/c/a');
+  }
+  const packet = h.messages.findLast(({ kind }) => kind === 'response');
+  assert.equal(packet.method, 'POST');
+  const model = importBrowserResponse(packet.body, packet);
+  assert.deepEqual(
+    model.turns.map(({ id }) => id),
+    ['u0', 'a0', 'u1', 'a1', 'u2', 'a2'],
   );
   assert.equal(model.verification.status, 'verified');
 });

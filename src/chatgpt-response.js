@@ -3,8 +3,8 @@ import { readExport } from './export-graph.js';
 import { importBranch } from './import.js';
 import { LIMITS } from './model.js';
 import { toMappingConversation } from './paged-conversation.js';
+import { utf8ByteLength } from './utf8.js';
 
-const encoder = new TextEncoder();
 const hosts = new Set(['chatgpt.com', 'chat.openai.com']);
 const isChatGPT = (url) =>
   url.protocol === 'https:' &&
@@ -71,7 +71,7 @@ export function readBrowserResponse(body, { pageUrl, responseUrl, capturedAt, me
     !['GET', 'POST'].includes(method)
   )
     throw new TypeError('The response does not belong to the selected conversation.');
-  if (typeof body !== 'string' || encoder.encode(body).byteLength > LIMITS.maxImportBytes)
+  if (typeof body !== 'string' || utf8ByteLength(body) > LIMITS.maxImportBytes)
     throw new RangeError('The conversation response exceeds the 64 MiB limit.');
   let raw;
   try {

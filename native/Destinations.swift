@@ -56,6 +56,17 @@ final class ComposerRegistry {
         // Same-title windows of one app get a short handle cue so they stay distinguishable.
         let counts = Dictionary(grouping: found) { "\($0.1.app.processIdentifier):\($0.1.title)" }.mapValues(\.count)
         var ordinals: [String: Int] = [:]
+        var iconsByPid: [pid_t: NSImage] = [:]
+        func smallIcon(for app: NSRunningApplication) -> NSImage? {
+            if let cached = iconsByPid[app.processIdentifier] { return cached }
+            guard let source = app.icon else { return nil }
+            let small = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+                source.draw(in: rect)
+                return true
+            }
+            iconsByPid[app.processIdentifier] = small
+            return small
+        }
         let targets = found.map { id, choice in
             let key = "\(choice.app.processIdentifier):\(choice.title)"
             ordinals[key, default: 0] += 1
@@ -71,7 +82,7 @@ final class ComposerRegistry {
                 return choice.needsIdentityCue ? "\(title) · #\(choice.identityOrdinal)" : title
             }
                 ?? (choice.title == choice.app.localizedName && !choice.needsIdentityCue ? nil : choice.displayLabel(limit: 60))
-            return Target(id: id, app: app, window: label ?? "", icon: choice.app.icon)
+            return Target(id: id, app: app, window: label ?? "", icon: smallIcon(for: choice.app))
         }
         // Terminal windows: any terminal app's windows, whatever it is. Each gets the line on the clipboard.
         var terminals: [String: WindowChoice] = [:]
@@ -88,7 +99,7 @@ final class ComposerRegistry {
                 choice.identityOrdinal = index + 1
                 choice.needsIdentityCue = listed.filter { $0.title == choice.title }.count > 1
                 terminalTargets.append(Target(id: id, app: safeLabel(app.localizedName ?? "Terminal", limit: 48),
-                                              window: choice.displayLabel(limit: 60), icon: app.icon, terminal: true))
+                                              window: choice.displayLabel(limit: 60), icon: smallIcon(for: app), terminal: true))
             }
         }
         return Discovery(targets: targets + terminalTargets, choices: choices, terminals: terminals,

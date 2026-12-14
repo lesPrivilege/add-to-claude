@@ -94,14 +94,20 @@ export async function checkInvariants(root = defaultRoot) {
       );
   }
   if (lock.version !== pkg.version)
-    fail('pkg.lock-version', `package-lock.json version (${lock.version}) != package.json (${pkg.version}).`);
+    fail(
+      'pkg.lock-version',
+      `package-lock.json version (${lock.version}) != package.json (${pkg.version}).`,
+    );
 
   // 2. Node version & release metadata sync (Info.plist, .nvmrc, Sparkle, THIRD_PARTY_NOTICES.md).
   const nvmrc = (await readFile(path.join(root, '.nvmrc'), 'utf8')).trim();
   const nvmrcMajor = nvmrc.split('.')[0];
   const engineMajor = /^>=(\d+)/u.exec(pkg.engines?.node ?? '')?.[1];
   if (!engineMajor || nvmrcMajor !== engineMajor)
-    fail('meta.node-version', `.nvmrc (${nvmrc}) major must match package.json engines.node (${pkg.engines?.node}).`);
+    fail(
+      'meta.node-version',
+      `.nvmrc (${nvmrc}) major must match package.json engines.node (${pkg.engines?.node}).`,
+    );
 
   const plist = await readFile(path.join(root, 'native/Info.plist'), 'utf8');
   if (plistString(plist, 'CFBundleIdentifier') !== 'io.lesprivilege.add-to-claude')
@@ -192,7 +198,10 @@ export async function checkInvariants(root = defaultRoot) {
   }
   for (const name of srcImports.keys()) {
     if (!bundled.has(name) && !reachableFromObserver.has(name))
-      fail('src.wired', `src/${name}.js is neither in scripts/build-webkit.js nor page-observer.js.`);
+      fail(
+        'src.wired',
+        `src/${name}.js is neither in scripts/build-webkit.js nor page-observer.js.`,
+      );
   }
   try {
     await bundle();
@@ -224,7 +233,10 @@ export async function checkInvariants(root = defaultRoot) {
       if (rule.re.test(code)) fail('native.boundary', `${rel(file)} uses forbidden ${rule.msg}.`);
     }
     if (base !== 'Updates.swift' && /^\s*import\s+Sparkle\b/mu.test(code))
-      fail('native.sparkle-isolation', `${rel(file)} must not import Sparkle (only Updates.swift may).`);
+      fail(
+        'native.sparkle-isolation',
+        `${rel(file)} must not import Sparkle (only Updates.swift may).`,
+      );
     if (base === 'Prepared.swift' && /^\s*import\s+AppKit\b/mu.test(code))
       fail('native.prepared-pure', 'native/Prepared.swift must not import AppKit.');
     if (base !== 'Composer.swift') {
@@ -233,9 +245,14 @@ export async function checkInvariants(root = defaultRoot) {
       if (/\bpostToPid\s*\(/u.test(code))
         fail('native.no-post-pid', `${rel(file)} must not call postToPid.`);
     } else {
-      for (const match of code.matchAll(/CGEvent\s*\(\s*keyboardEventSource[\s\S]{0,120}?virtualKey\s*:\s*(\d+)/gu)) {
+      for (const match of code.matchAll(
+        /CGEvent\s*\(\s*keyboardEventSource[\s\S]{0,120}?virtualKey\s*:\s*(\d+)/gu,
+      )) {
         if (match[1] !== '9')
-          fail('native.composer-only-paste', `Composer.swift synthesizes virtualKey ${match[1]}; only 9 (V) is allowed.`);
+          fail(
+            'native.composer-only-paste',
+            `Composer.swift synthesizes virtualKey ${match[1]}; only 9 (V) is allowed.`,
+          );
       }
     }
     for (const match of code.matchAll(/AXUIElementPerformAction\s*\([^,]+,\s*([^)]+)\)/gu)) {
@@ -244,7 +261,10 @@ export async function checkInvariants(root = defaultRoot) {
     }
     if (base === 'Delivery.swift' || base === 'Terminal.swift') {
       if (!code.includes('0o700') || !code.includes('0o600'))
-        fail('native.disk-perms', `${rel(file)} must enforce 0o700 directory and 0o600 file permissions.`);
+        fail(
+          'native.disk-perms',
+          `${rel(file)} must enforce 0o700 directory and 0o600 file permissions.`,
+        );
     }
   }
 
@@ -259,7 +279,10 @@ export async function checkInvariants(root = defaultRoot) {
     for (const match of svg.matchAll(/\b(?:fill|stroke)="([^"]+)"/gu)) {
       const value = match[1].toLowerCase();
       if (!['none', '#000', '#000000', 'black', 'currentcolor'].includes(value))
-        fail('icons.monochrome', `${rel(file)} template glyph has non-template color "${match[1]}".`);
+        fail(
+          'icons.monochrome',
+          `${rel(file)} template glyph has non-template color "${match[1]}".`,
+        );
     }
   }
   const appIcon = await readFile(path.join(root, 'native/brand/app-icon.svg'), 'utf8');
@@ -282,7 +305,8 @@ export async function checkInvariants(root = defaultRoot) {
     if (path.basename(file) === 'invariants.test.js') continue;
     const raw = await readFile(file, 'utf8');
     for (const pat of secretPatterns) {
-      if (pat.re.test(raw)) fail('tests.synthetic-only', `${rel(file)} appears to contain a ${pat.msg}.`);
+      if (pat.re.test(raw))
+        fail('tests.synthetic-only', `${rel(file)} appears to contain a ${pat.msg}.`);
     }
   }
 
@@ -315,5 +339,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     for (const error of errors) process.stderr.write(`FAIL ${error}\n`);
     process.exit(1);
   }
-  process.stdout.write('PASS: all repository boundary, security, metadata, and icon invariants hold.\n');
+  process.stdout.write(
+    'PASS: all repository boundary, security, metadata, and icon invariants hold.\n',
+  );
 }

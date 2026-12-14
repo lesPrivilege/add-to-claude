@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Combine
 import ServiceManagement
 import Security
 import SwiftUI
@@ -12,19 +13,46 @@ enum Preferences {
     static let restoreLastWindow = "RestoreLastWindow"
     static let downloadOnAdd = "DownloadOnAdd"
     static let deliveryMode = "DeliveryMode"
+    static let hibernateAfter = "HibernateAfterSeconds"
     /// Apps seen to ignore AX text insertion; Add pastes into them without waiting first.
     static let appsUsingPaste = ignoringKey
 
     static func register() {
         let defaults: [String: Any] = [keepPanelOpen: false, showAtLaunch: true, shortcut: Shortcut.none.rawValue,
                                        restoreLastWindow: true, downloadOnAdd: true,
-                                       deliveryMode: DeliveryMode.filePath.rawValue]
+                                       deliveryMode: DeliveryMode.filePath.rawValue,
+                                       hibernateAfter: HibernateDelay.fiveMinutes.rawValue]
         UserDefaults.standard.register(defaults: defaults.merging(HistoryKeys.defaults) { $1 })
     }
 
     static var pinned: Bool {
         get { UserDefaults.standard.bool(forKey: keepPanelOpen) }
         set { UserDefaults.standard.set(newValue, forKey: keepPanelOpen) }
+    }
+}
+
+/// How long after hiding an idle panel before unloading the embedded WKWebView to release WebKit memory.
+enum HibernateDelay: Int, CaseIterable, Identifiable {
+    case oneMinute = 60
+    case fiveMinutes = 300
+    case fifteenMinutes = 900
+    case thirtyMinutes = 1800
+    case never = 0
+
+    var id: Int { rawValue }
+    var title: String {
+        switch self {
+        case .oneMinute: "After 1 minute"
+        case .fiveMinutes: "After 5 minutes"
+        case .fifteenMinutes: "After 15 minutes"
+        case .thirtyMinutes: "After 30 minutes"
+        case .never: "Never"
+        }
+    }
+    var seconds: TimeInterval { TimeInterval(rawValue) }
+    static var current: HibernateDelay {
+        if UserDefaults.standard.object(forKey: Preferences.hibernateAfter) == nil { return .fiveMinutes }
+        return HibernateDelay(rawValue: UserDefaults.standard.integer(forKey: Preferences.hibernateAfter)) ?? .fiveMinutes
     }
 }
 
@@ -109,11 +137,13 @@ protocol UpdateControls: AnyObject {
     func checkNow()
 }
 
-/// The separate Settings window. It floats above the chat panel and keeps it shown while open.
+/// The separate Settings window. Releases its SwiftUI hosting hierarchy on close so zero background timers or state remain.
 final class SettingsWindow: NSObject, NSWindowDelegate {
     var reload: () -> Void = {}
     var signOut: () -> Void = {}
     var clearWebCache: () -> Void = {}
+    var sleepPage: (@escaping (String?) -> Void) -> Void = { $0(nil) }
+    var isSleeping: () -> Bool = { false }
     var shortcutTaken: () -> Bool = { false }
     var updates: UpdateControls?
     /// Called when the window closes, so whatever it stood in for can come back.
@@ -127,11 +157,17 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// Shows Settings with its top-left corner at `topLeft` (screen coordinates), or centred.
     func show(at topLeft: NSPoint? = nil) {
         if window == nil {
-            let view = SettingsView(reload: { [weak self] in self?.reload() }, signOut: { [weak self] in self?.signOut() },
-                                    clearWebCache: { [weak self] in self?.clearWebCache() },
-                                    shortcutTaken: { [weak self] in self?.shortcutTaken() ?? false }, updates: updates)
-            // Like the chat panel, a nonactivating panel: it takes keyboard focus and draws as active
-            // without this accessory app becoming active, which macOS refuses while another app is in front.
+            let view = SettingsView(
+                reload: { [weak self] in self?.reload() },
+                signOut: { [weak self] in self?.signOut() },
+                clearWebCache: { [weak self] in self?.clearWebCache() },
+                sleepPage: { [weak self] done in
+                    guard let self else { return done("The chat page is closed.") }
+                    self.sleepPage(done)
+                },
+                isSleeping: { [weak self] in self?.isSleeping() ?? false },
+                shortcutTaken: { [weak self] in self?.shortcutTaken() ?? false },
+                updates: updates)
             let window = NSPanel(contentRect: .zero, styleMask: [.titled, .closable, .nonactivatingPanel],
                                  backing: .buffered, defer: false)
             window.contentViewController = NSHostingController(rootView: view)
@@ -151,7 +187,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
     }
 
-    func windowWillClose(_ notification: Notification) { closed() }
+    func windowWillClose(_ notification: Notification) {
+        window?.contentViewController = nil
+        window = nil
+        closed()
+    }
 }
 
 /// How this copy is signed: a stable identity keeps macOS permissions across updates; ad-hoc does not.
@@ -180,6 +220,8 @@ private struct SettingsView: View {
     let reload: () -> Void
     let signOut: () -> Void
     let clearWebCache: () -> Void
+    let sleepPage: (@escaping (String?) -> Void) -> Void
+    let isSleeping: () -> Bool
     let shortcutTaken: () -> Bool
     let updates: UpdateControls?
 
@@ -189,10 +231,15 @@ private struct SettingsView: View {
     @AppStorage(Preferences.restoreLastWindow) private var restoreLast = true
     @AppStorage(Preferences.downloadOnAdd) private var downloadOnAdd = true
     @AppStorage(Preferences.deliveryMode) private var deliveryMode = DeliveryMode.filePath
+    @AppStorage(Preferences.hibernateAfter) private var hibernateAfter = HibernateDelay.fiveMinutes.rawValue
     @AppStorage(HistoryKeys.remember) private var rememberAdded = true
     @AppStorage(HistoryKeys.days) private var historyDays = 30
     @State private var confirmClear = false
     @State private var cacheCleared = false
+    @State private var sleeping = false
+    @State private var sleepMessage: String?
+    @State private var checkingSleep = false
+    private let statusTick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     @State private var pasteApps = SettingsView.pastedApps()
     @State private var login = SMAppService.mainApp.status
     @State private var loginProblem = false
@@ -204,7 +251,6 @@ private struct SettingsView: View {
     @State private var canCheck = true
     @State private var checksDaily = true
     @State private var installsOnQuit = true
-    private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Form {
@@ -278,8 +324,25 @@ private struct SettingsView: View {
             } header: { sectionHeader("History", glyph: "waiting") }
 
             Section {
+                Picker("Unload ChatGPT when hidden", selection: $hibernateAfter) {
+                    ForEach(HibernateDelay.allCases) { Text($0.title).tag($0.rawValue) }
+                }
+                LabeledContent("WebKit page") {
+                    HStack(spacing: 6) {
+                        Text(sleeping ? "Sleeping" : "Active").foregroundStyle(.secondary)
+                        Button("Sleep Now") {
+                            checkingSleep = true
+                            sleepPage { message in
+                                sleepMessage = message
+                                sleeping = isSleeping()
+                                checkingSleep = false
+                            }
+                        }.disabled(sleeping || checkingSleep || pinned)
+                    }
+                }
+                note(sleepMessage ?? "The page stays active while pinned, replying, downloading, or holding an unsent draft.")
                 LabeledContent("Web cache") {
-                    Button("Clear and Reload") { clearWebCache(); cacheCleared = true }
+                    Button(sleeping ? "Clear Cache" : "Clear and Reload") { clearWebCache(); cacheCleared = true; sleeping = isSleeping() }
                 }
                 note(cacheCleared ? "Cleared. Your ChatGPT sign-in is kept."
                      : "Try this first if the ChatGPT page misbehaves. Your sign-in is kept.")
@@ -288,7 +351,7 @@ private struct SettingsView: View {
                 }
                 note("This session's hand-off steps, times and sizes. Never message text, titles, file names or paths.")
                 note("Clearing never touches files you downloaded, your settings or your sign-in.")
-            } header: { sectionHeader("Storage & Diagnostics", glyph: "folder") }
+            } header: { sectionHeader("Storage & Memory", glyph: "folder") }
 
             Section {
                 LabeledContent("Accessibility") {
@@ -304,7 +367,7 @@ private struct SettingsView: View {
                 }
                 LabeledContent("ChatGPT") {
                     HStack(spacing: 6) {
-                        Button("Reload") { reload() }
+                        Button("Reload") { reload(); sleeping = isSleeping() }
                         Button("Sign Out…", role: .destructive) { confirmSignOut = true }
                     }
                 }
@@ -323,7 +386,6 @@ private struct SettingsView: View {
                               : "Ad-hoc builds change their signature, so macOS asks for Accessibility after every update. Run scripts/make-signing-identity.sh once, then rebuild.")
                 }
                 if let updates {
-                    // Mirrored in @State: SwiftUI does not observe Sparkle's own settings.
                     Toggle("Check for updates daily", isOn: $checksDaily)
                         .onChange(of: checksDaily) { updates.automaticallyChecks = checksDaily }
                     Toggle("Download and install updates when quitting", isOn: $installsOnQuit)
@@ -334,7 +396,7 @@ private struct SettingsView: View {
                             if let lastCheck {
                                 Text("Checked \(lastCheck.formatted(.relative(presentation: .named)))").foregroundStyle(.secondary)
                             }
-                            Button("Check Now") { updates.checkNow() }.disabled(!canCheck) // Not while one downloads.
+                            Button("Check Now") { updates.checkNow() }.disabled(!canCheck)
                         }
                     }
                     note("Each check asks GitHub for this project's update feed. GitHub sees your IP address, this app's and Sparkle's versions, and your preferred languages; nothing else is sent. An update is installed only if it is signed with the project's update key.")
@@ -345,22 +407,22 @@ private struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        // Shorter than the panel (760) it opens over; the grouped form scrolls, as System Settings does.
         .frame(width: 480, height: 560)
         .onChange(of: shortcut) { taken = shortcut != .none && shortcutTaken() }
-        .onReceive(tick) { _ in
-            trusted = AXIsProcessTrusted()
-            login = SMAppService.mainApp.status
-            pasteApps = SettingsView.pastedApps()
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in refresh() }
+        .onReceive(statusTick) { _ in
+            sleeping = isSleeping()
             lastCheck = updates?.lastCheck
             canCheck = updates?.canCheck ?? false
-            // Sparkle's own alert can change these too.
-            if let updates {
-                if checksDaily != updates.automaticallyChecks { checksDaily = updates.automaticallyChecks }
-                if installsOnQuit != updates.automaticallyInstalls { installsOnQuit = updates.automaticallyInstalls }
-            }
+        }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: NSNotification.Name("com.apple.accessibility.api"))) { _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { trusted = AXIsProcessTrusted() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            pasteApps = SettingsView.pastedApps()
         }
         .onAppear {
+            refresh()
             checksDaily = updates?.automaticallyChecks ?? false
             installsOnQuit = updates?.automaticallyInstalls ?? false
         }
@@ -374,9 +436,22 @@ private struct SettingsView: View {
             Text("The next Add into any conversation offers all turns again and downloads its files again. The hand-off files written for terminals are removed. Your conversations, drafts and saved files are not touched.")
         }
         .confirmationDialog("Sign out of ChatGPT in Add to Claude?", isPresented: $confirmSignOut) {
-            Button("Sign Out", role: .destructive) { signOut() }
+            Button("Sign Out", role: .destructive) { signOut(); sleeping = isSleeping() }
         } message: {
             Text("This clears the panel's cookies and site data. Your conversations stay on ChatGPT.")
+        }
+    }
+
+    private func refresh() {
+        trusted = AXIsProcessTrusted()
+        login = SMAppService.mainApp.status
+        pasteApps = SettingsView.pastedApps()
+        lastCheck = updates?.lastCheck
+        canCheck = updates?.canCheck ?? false
+        sleeping = isSleeping()
+        if let updates {
+            if checksDaily != updates.automaticallyChecks { checksDaily = updates.automaticallyChecks }
+            if installsOnQuit != updates.automaticallyInstalls { installsOnQuit = updates.automaticallyInstalls }
         }
     }
 

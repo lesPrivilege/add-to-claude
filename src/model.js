@@ -1,4 +1,6 @@
 /** The portable data boundary. No browser, filesystem, network or shell access. */
+import { utf8ByteLength } from './utf8.js';
+
 export const LIMITS = Object.freeze({
   maxTextBytes: 8 * 1024 * 1024,
   maxImportBytes: 64 * 1024 * 1024,
@@ -9,7 +11,6 @@ export const LIMITS = Object.freeze({
   maxAttachmentBytes: 25 * 1024 * 1024,
 });
 
-const encoder = new TextEncoder();
 const sourceTypes = new Set([
   'chatgpt-export',
   'chatgpt-response',
@@ -200,7 +201,7 @@ export function validateConversation(data) {
   }
   let bytes = 0;
   const count = (value) => {
-    bytes += encoder.encode(value).byteLength;
+    bytes += utf8ByteLength(value);
     if (bytes > LIMITS.maxTextBytes)
       throw new RangeError('Selected conversation exceeds the 8 MiB text limit.');
     return value;

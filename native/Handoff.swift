@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 
 /// The strip under the chat: what will be handed off, to which window, and Add.
-final class HandoffBar: NSViewController {
+final class HandoffBar: NSViewController, NSPopoverDelegate {
     var retryCapture: (String) -> Void = { _ in }
     var captureVisible: (String, @escaping (Bool) -> Void) -> Void = { _, done in done(false) }
     /// Whether this exact preparation is still what the page shows. Checked again just before writing.
@@ -56,7 +56,10 @@ final class HandoffBar: NSViewController {
     private var deliveryMode: DeliveryMode { DeliveryMode.current }
     private var usesFilePath: Bool { terminal != nil || deliveryMode == .filePath }
     private var discovering = false
-    private var busy = false
+    var onWorkFinished: () -> Void = {}
+    private(set) var busy = false {
+        didSet { if oldValue && !busy { onWorkFinished() } }
+    }
     private var operation = UUID()
     private var waitingForFiles: (id: UUID, revision: UUID, done: (FileWaitResult) -> Void)?
     private(set) var panelOpen = false
@@ -237,9 +240,15 @@ final class HandoffBar: NSViewController {
         render()
     }
 
+    private var lastHandoffCleanup = Date.distantPast
+
     /// Re-read what can change while the panel is hidden.
     func willShow() {
-        HandoffFiles.shared.remove(olderThan: 24 * 3600)
+        let now = Date()
+        if now.timeIntervalSince(lastHandoffCleanup) >= 3600 {
+            lastHandoffCleanup = now
+            HandoffFiles.shared.remove(olderThan: 24 * 3600)
+        }
         findWindows()
     }
 
@@ -511,6 +520,7 @@ final class HandoffBar: NSViewController {
         }()
         let popover = NSPopover()
         popover.behavior = .transient
+        popover.delegate = self
         let picker = TurnPicker(turns: prepared.turnList, added: analysis.added, lastAdd: Set(analysis.lastBatch.map(\.id)),
                                 changed: Set(analysis.changedTurns.map(\.id)),
                                 selected: start,
@@ -709,11 +719,7 @@ final class HandoffBar: NSViewController {
             let title = target.window.isEmpty ? target.app : "\(target.window) · \(target.app)"
             let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             item.representedObject = target.id
-            item.image = target.icon.map { icon in
-                let copy = icon.copy() as! NSImage
-                copy.size = NSSize(width: 16, height: 16)
-                return copy
-            }
+            item.image = target.icon
             self.picker.menu?.addItem(item)
         }
         targets.filter { !$0.terminal }.forEach(row)
@@ -789,6 +795,10 @@ final class HandoffBar: NSViewController {
     func apply(_ found: Discovery) {
         registry.apply(found)
         targets = found.targets
+        let aliveSlots = Set(NSWorkspace.shared.runningApplications.compactMap { app in
+            app.launchDate.map { "\(app.processIdentifier)|\($0.timeIntervalSince1970)" }
+        })
+        sessions.removeAll { !aliveSlots.contains($0.slot) }
         // A window that closed takes its identity and box with it before anything else is chosen.
         if let composer, registry.id(ofComposer: composer) == nil { self.composer = nil; lastBox = nil; settle(nil) }
         if let terminal, registry.id(ofTerminal: terminal) == nil { self.terminal = nil; settle(nil) }
@@ -865,9 +875,15 @@ final class HandoffBar: NSViewController {
         filesPopover?.close()
         let popover = NSPopover()
         popover.behavior = .transient
+        popover.delegate = self
         popover.contentViewController = filesList()
         filesPopover = popover
         popover.show(relativeTo: filesButton.bounds, of: filesButton, preferredEdge: .maxY)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if notification.object as? NSPopover === filesPopover { filesPopover = nil }
+        if notification.object as? NSPopover === turnsPopover { turnsPopover = nil }
     }
 
     /// One row per file: saved (with its path), downloadable now, or waiting for the chat to fetch it.

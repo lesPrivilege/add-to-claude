@@ -219,6 +219,7 @@ import WebKit
             web.loadHTMLString("<!doctype html><title>Synthetic</title><main>Chat</main>", baseURL: URL(string: "https://chatgpt.com/c/one")!)
         }
         let window = NSWindow(contentViewController: chat)
+        chat.willShow()
         window.setContentSize(NSSize(width: 480, height: 640))
         let web = webView!
         pump(until: { !web.isLoading && web.url != nil }, "synthetic page loads")
@@ -364,6 +365,7 @@ import WebKit
 
         testPageDownloads(chat, web: web)
         testClipboardAndNewChat(chat, web: web)
+        testHibernationAndDraft(scripts: scripts)
         linkedFiles()
         fileLinkChoice()
         checkCounts()
@@ -371,6 +373,60 @@ import WebKit
         diagnostics()
         print("PASS: \(checks) WebKit checks in a real WKWebView")
         exit(0)
+    }
+
+    static func testHibernationAndDraft(scripts: URL) {
+        var mountedWeb: WKWebView?
+        let lazyChat = ChatController(scripts: scripts, downloadFolder: { _ in scripts.appendingPathComponent("downloads") },
+                                      eagerLoad: false) { web in
+            mountedWeb = web
+            web.loadHTMLString("<!doctype html><title>Lazy</title><main><form><textarea id='prompt-textarea'></textarea></form></main>",
+                               baseURL: URL(string: "https://chatgpt.com/c/lazy")!)
+        }
+        _ = lazyChat.view
+        check(lazyChat.isHibernated && mountedWeb == nil, "eagerLoad: false starts hibernated with zero WKWebView")
+        lazyChat.willShow()
+        pump(until: { mountedWeb != nil && !mountedWeb!.isLoading }, "willShow wakes WKWebView on demand")
+        check(!lazyChat.isHibernated, "controller reports active after wake")
+        let web = mountedWeb!
+        check(evaluate(web, "globalThis.addToClaudeDraftState?.()", in: .defaultClient) as? String == "empty",
+              "empty composer reports no unsent draft")
+        _ = evaluate(web, "document.querySelector('#prompt-textarea').value = 'unsent draft text'; true")
+        check(evaluate(web, "globalThis.addToClaudeDraftState?.()", in: .defaultClient) as? String == "draft",
+              "non-empty composer reports unsent draft")
+        lazyChat.didHide()
+        func attemptSleep() -> String? {
+            var completed = false
+            var message: String?
+            lazyChat.sleepPage { result in
+                message = result
+                completed = true
+            }
+            pump(until: { completed }, "sleep attempt completes")
+            return message
+        }
+        check(attemptSleep() != nil && !lazyChat.isHibernated, "sleep preserves an unsent draft")
+        _ = evaluate(web, """
+            document.querySelector('#prompt-textarea').value = '';
+            document.querySelector('form').insertAdjacentHTML('beforeend', '<div data-testid="attachment-chip"></div>');
+            true
+            """)
+        check(attemptSleep() != nil && !lazyChat.isHibernated, "sleep preserves an attachment-only draft")
+        _ = evaluate(web, """
+            document.querySelector('[data-testid="attachment-chip"]').remove();
+            document.querySelector('main').insertAdjacentHTML('beforeend', '<button data-testid="stop-button">Stop</button>');
+            true
+            """)
+        check(attemptSleep() != nil && !lazyChat.isHibernated, "sleep preserves a reply visible only in the DOM")
+        _ = evaluate(web, "document.querySelector('button').remove(); true")
+        var staleCompleted = false
+        lazyChat.sleepPage { _ in staleCompleted = true }
+        lazyChat.willShow()
+        lazyChat.didHide()
+        pump(until: { staleCompleted }, "stale sleep probe completes")
+        check(!lazyChat.isHibernated, "show and hide invalidate an in-flight sleep probe")
+        check(attemptSleep() == nil && lazyChat.isHibernated && lazyChat.prepared == nil,
+              "an empty idle composer can release the WKWebView")
     }
 
     static func testClipboardAndNewChat(_ chat: ChatController, web: WKWebView) {

@@ -13,11 +13,12 @@ final class ChatPanel: NSPanel {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     private var item: NSStatusItem!
     private var panel: ChatPanel!
-    private let chat = ChatController()
+    private let chat = ChatController(eagerLoad: false)
     private let settings = SettingsWindow()
     private let updates = Updates()
     private lazy var hotkey = Hotkey { [weak self] in self?.toggle() }
     private var clickMonitor: Any?
+    private var activationObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Preferences.register()
@@ -28,7 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         settings.updates = updates
         panel = ChatPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 760),
                           styleMask: [.borderless, .resizable],
-                          backing: .buffered, defer: false)
+                          backing: .buffered, defer: true)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -52,6 +53,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         settings.reload = { [weak self] in self?.chat.reload() }
         settings.signOut = { [weak self] in self?.chat.signOut() }
         settings.clearWebCache = { [weak self] in self?.chat.clearWebCache() }
+        settings.sleepPage = { [weak self] done in
+            guard let self else { return done("The chat page is closed.") }
+            self.requestSleep(done)
+        }
+        settings.isSleeping = { [weak self] in self?.chat.isHibernated ?? true }
         settings.shortcutTaken = { [weak self] in !(self?.hotkey.use(.current) ?? true) }
         settings.closed = { [weak self] in
             guard let self, self.returnToPanel else { return }
@@ -64,7 +70,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self?.hotkey.use(.current)
             self?.chat.preferencesChanged()
         }
-        watchForElsewhere()
 
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = glyph("brand", size: 18)
@@ -74,6 +79,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         item.button?.action = #selector(click)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         if UserDefaults.standard.bool(forKey: Preferences.showAtLaunch) { showWhenPlaced(attempts: 40) }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopWatchingElsewhere()
     }
 
     /// Never shown for an accessory app, but its key equivalents reach the chat: editing, Settings, reload.
@@ -106,13 +115,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard returnToPanel else { return settings.show() }
         let corner = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
         panel.orderOut(nil)
+        item.button?.highlight(false)
+        stopWatchingElsewhere()
+        chat.didHide()
         settings.show(at: corner)
     }
     private var returnToPanel = false
     @objc private func checkForUpdates() { updates.checkNow() }
-    /// Check for Updates… is off while an update downloads in the background (the panel's header says so).
+    private func requestSleep(_ done: @escaping (String?) -> Void) {
+        chat.sleepPage { [weak self] message in
+            if message == nil, let self, self.panel.isVisible {
+                self.panel.orderOut(nil)
+                self.item.button?.highlight(false)
+                self.stopWatchingElsewhere()
+                self.chat.didHide()
+            }
+            done(message)
+        }
+    }
+
+    @objc private func sleepChatPage() {
+        requestSleep { message in
+            guard let message else { return }
+            let alert = NSAlert()
+            alert.messageText = "Chat page stayed active"
+            alert.informativeText = message
+            alert.runModal()
+        }
+    }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        item.action != #selector(checkForUpdates) || updates.canCheck
+        if item.action == #selector(checkForUpdates) { return updates.canCheck }
+        if item.action == #selector(sleepChatPage) { return chat.canHibernate }
+        return true
     }
     @objc private func reloadPage() { chat.reload() }
     @objc private func goBack() { chat.goBack() }
@@ -120,6 +154,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func click() {
         if NSApp.currentEvent?.type == .rightMouseUp {
             let menu = NSMenu()
+            let sleepItem = menu.addItem(withTitle: chat.isHibernated ? "Chat Page Sleeping" : "Sleep Chat Page",
+                                         action: #selector(sleepChatPage), keyEquivalent: "")
+            sleepItem.target = self
+            sleepItem.isEnabled = chat.canHibernate
+            menu.addItem(.separator())
             menu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",").target = self
             menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "").target = self
             menu.addItem(.separator())
@@ -163,37 +202,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         panel.setFrameTopLeftPoint(NSPoint(x: x, y: anchor.y - 4))
         chat.willShow()
         item.button?.highlight(true)
+        startWatchingElsewhere()
         NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
     }
 
-    /// Hiding never destroys the page: a reply keeps streaming and the conversation stays prepared.
+    /// Hiding keeps active replies running and schedules idle WebKit hibernation.
     func hide() {
         panel.orderOut(nil)
         item.button?.highlight(false)
+        stopWatchingElsewhere()
+        chat.didHide()
         NSApp.hide(nil)
     }
 
     /// Whether something of ours needs the panel to stay, or the user pinned it.
     private var staysOpen: Bool { Preferences.pinned || chat.keepsPanelOpen || settings.isKey }
 
-    /// A popover's dismissal: a click in another app, or another app coming forward, hides the panel unless it
-    /// is pinned. A nonactivating panel may never make this app active, so resign notifications alone miss it.
-    /// A left click decides when it is released, not pressed: a file dragged from Finder onto the chat is
-    /// released over the panel and keeps it, where hiding on the press took the drop target away.
-    private func watchForElsewhere() {
+    /// Installed only while the panel is visible so macOS App Nap is never blocked when idle.
+    private func startWatchingElsewhere() {
+        guard clickMonitor == nil, activationObserver == nil else { return }
         let elsewhere = { [weak self] in
             guard let self, self.panel.isVisible, !self.staysOpen,
                   !self.panel.frame.contains(NSEvent.mouseLocation) else { return }
             self.panel.orderOut(nil)
             self.item.button?.highlight(false)
+            self.stopWatchingElsewhere()
+            self.chat.didHide()
         }
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .rightMouseDown]) { _ in elsewhere() }
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
-                                                          object: nil, queue: .main) { [weak self] note in
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
             self?.afterRelease(elsewhere)
+        }
+    }
+
+    private func stopWatchingElsewhere() {
+        if let clickMonitor {
+            NSEvent.removeMonitor(clickMonitor)
+            self.clickMonitor = nil
+        }
+        if let activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
+            self.activationObserver = nil
         }
     }
 

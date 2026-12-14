@@ -1,5 +1,6 @@
 import { originalSource, unassignedSource } from './chatgpt-response.js';
 import { LIMITS, safeUrl } from './model.js';
+import { utf8ByteLength } from './utf8.js';
 
 const roleSelector = '[data-message-author-role="user"], [data-message-author-role="assistant"]';
 const mediaSelector = 'img, canvas, video, svg[role="img"], svg[aria-label]';
@@ -7,6 +8,13 @@ const invisible = '[hidden], [inert], [aria-hidden="true"], .sr-only';
 const excluded = `script, style, template, noscript, iframe, form, input, textarea, select, [contenteditable="true"], ${invisible}, [role="toolbar"], [data-testid*="copy"], [data-testid^="voice-"]`;
 const streamingSelector =
   'button[data-testid="stop-button"], button[aria-label="Stop generating"], [data-is-streaming="true"]';
+export function hasLiveReply(chat) {
+  const visibility = new WeakMap();
+  return [...chat.querySelectorAll(streamingSelector)].some(
+    (node) => !hiddenInTree(node, visibility, invisible),
+  );
+}
+
 const identifier = /^[A-Za-z0-9_-]{1,200}$/u;
 const clean = (text) => text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, '');
 const escape = (text) =>
@@ -201,7 +209,7 @@ function serialize(element, page, budget) {
   };
   const markdown = read(element).trim();
   const text = plain.join('').trim();
-  budget.count -= budget.encoder.encode(markdown).byteLength;
+  budget.count -= utf8ByteLength(markdown);
   return { markdown, text, links: [...links] };
 }
 
@@ -220,6 +228,8 @@ export function watchChatGPTDom(
   )
     return {
       schedule() {},
+      pause() {},
+      resume() {},
       startReply() {},
       retry() {},
       read() {},
@@ -227,11 +237,12 @@ export function watchChatGPTDom(
         return [];
       },
     };
-  const encoder = new TextEncoder();
   let cache = new WeakMap(),
     timer,
     quietUntil = 0,
     sawStreaming = false,
+    observing = false,
+    paused = false,
     selected,
     previous,
     revision = 0,
@@ -279,21 +290,19 @@ export function watchChatGPTDom(
       selected = source.pageUrl;
       cache = new WeakMap();
       previous = undefined;
+      previousRows = [];
       sawStreaming = false;
     }
     const chat = main();
     if (!chat) return;
-    const controlVisibility = new WeakMap();
     const networkPending = networkReplying();
-    const live = [...chat.querySelectorAll(streamingSelector)].some(
-      (node) => !hiddenInTree(node, controlVisibility, invisible),
-    );
+    const live = hasLiveReply(chat);
     if (networkPending && live) sawStreaming = true;
     const streaming = live || (networkPending && !sawStreaming);
     if (probeOnly || (streaming && !requested)) return;
     const visibility = new WeakMap();
     const rows = [...chat.querySelectorAll(roleSelector)];
-    const budget = { count: LIMITS.maxTextBytes, encoder };
+    const budget = { count: LIMITS.maxTextBytes };
     const turns = [],
       ids = new Set();
     let truncated = false,
@@ -416,6 +425,7 @@ export function watchChatGPTDom(
     timer = setTimeout(check, delay);
   };
   const schedule = () => {
+    if (paused) return;
     quietUntil = performance.now() + quietPeriod;
     timer ??= setTimeout(check, quietPeriod);
   };
@@ -453,7 +463,8 @@ export function watchChatGPTDom(
         // High-frequency style/class tweaks on outer scroll/layout wrappers during streaming should
         // not wipe cached rows unless the wrapper actually hides them or carries the stop control.
         const isStyleOrClass = attr === 'class' || attr === 'style';
-        const wrapsRows = previousRows.some((old) => element.contains(old));
+        const wrapsRows =
+          previousRows.length > 0 && previousRows.some((old) => element.contains(old));
         if (
           element.matches(`[data-message-author-role], ${streamingSelector}`) ||
           element.closest('main, [role="main"]') ||
@@ -477,7 +488,7 @@ export function watchChatGPTDom(
       schedule();
     }
   });
-  observer.observe(document, {
+  const observerOptions = {
     childList: true,
     subtree: true,
     characterData: true,
@@ -499,8 +510,28 @@ export function watchChatGPTDom(
       'alt',
       'open',
     ],
+  };
+  const startObserving = () => {
+    if (observing || paused) return;
+    observing = true;
+    observer.observe(document, observerOptions);
+  };
+  const stopObserving = () => {
+    if (observing) {
+      observing = false;
+      observer.disconnect();
+    }
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    previousRows = [];
+    cache = new WeakMap();
+  };
+  addEventListener('add-to-claude:before-navigation', () => {
+    bind();
+    previousRows = [];
   });
-  addEventListener('add-to-claude:before-navigation', bind);
   addEventListener('add-to-claude:assigned-conversation', () => {
     const page = pageKey();
     for (const row of main()?.querySelectorAll(roleSelector) ?? []) {
@@ -510,14 +541,20 @@ export function watchChatGPTDom(
     }
     schedule();
   });
+  addEventListener('pagehide', () => {
+    stopObserving();
+    previous = undefined;
+  });
+  const resume = () => {
+    if (paused) return;
+    startObserving();
+    schedule();
+  };
   addEventListener('pageshow', (event) => {
     if (event.persisted) previous = undefined;
-    schedule();
+    resume();
   });
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) schedule();
-  });
-  schedule();
+  resume();
   const media = (page, turns) => {
     if (page !== selected || !innerWidth || !innerHeight) return [];
     const byMessage = new Map();
@@ -526,7 +563,10 @@ export function watchChatGPTDom(
         byMessage.set(id, { turn: index + 1, role: turn.role });
     const captures = [];
     const visibility = new WeakMap();
-    for (const row of previousRows) {
+    const rows = previousRows.length
+      ? previousRows
+      : [...(main()?.querySelectorAll(roleSelector) ?? [])];
+    for (const row of rows) {
       const id = row.getAttribute('data-message-id') ?? '';
       const owner = byMessage.get(id);
       if (
@@ -581,6 +621,14 @@ export function watchChatGPTDom(
   };
   return {
     schedule,
+    pause() {
+      paused = true;
+      stopObserving();
+    },
+    resume() {
+      paused = false;
+      resume();
+    },
     startReply() {
       sawStreaming = false;
     },
@@ -590,7 +638,10 @@ export function watchChatGPTDom(
       cache = new WeakMap();
       return capture({ retry: true });
     },
-    read: (allowUnassigned = false) => capture({ requested: true, allowUnassigned }),
+    read(allowUnassigned = false) {
+      cache = new WeakMap();
+      return capture({ requested: true, allowUnassigned });
+    },
     media,
   };
 }
