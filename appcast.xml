@@ -4,13 +4,13 @@
     <title>Add to Claude</title>
     <link>https://github.com/lesPrivilege/add-to-claude</link>
     <item>
-      <title>0.8.1</title>
-      <pubDate>Mon, 30 Nov 2026 02:38:43 +0000</pubDate>
-      <sparkle:version>17</sparkle:version>
-      <sparkle:shortVersionString>0.8.1</sparkle:shortVersionString>
+      <title>0.9.1</title>
+      <pubDate>Mon, 14 Dec 2026 05:36:10 +0000</pubDate>
+      <sparkle:version>19</sparkle:version>
+      <sparkle:shortVersionString>0.9.1</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <link>https://github.com/lesPrivilege/add-to-claude/releases/tag/v0.8.1</link>
-      <enclosure url="https://github.com/lesPrivilege/add-to-claude/releases/download/v0.8.1/add-to-claude-0.8.1.zip" type="application/octet-stream" sparkle:edSignature="+6TM/BVoYR+90BoT4ZgXmQP3NI1hAesf1UfZt1x9MDXwkt6LYgiegRC36w10YIgur+DKFNcBEIOWnll2LqstCw==" length="2323054" />
+      <link>https://github.com/lesPrivilege/add-to-claude/releases/tag/v0.9.1</link>
+      <enclosure url="https://github.com/lesPrivilege/add-to-claude/releases/download/v0.9.1/add-to-claude-0.9.1.zip" type="application/octet-stream" sparkle:edSignature="HK/BuvhaYYwZQYoXpzRw399YZ+x+b5ZgmkTl0JFNwmGYNdwT7XUbcMPuZOz/vrjZi+ba8KbqOCdLU/xmdP1ODg==" length="2580067" />
     </item>
   </channel>
 </rss>
